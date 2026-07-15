@@ -30,6 +30,8 @@ type functionConfig struct {
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
 	AnalyzerRunnerConcurrency     ParamItem  `refreshable:"true"`
+	PyUDFEnabled                  ParamItem  `refreshable:"false"`
+	PyUDFLoadTimeout              ParamItem  `refreshable:"true"`
 }
 
 func (p *functionConfig) init(base *BaseTable) {
@@ -214,6 +216,24 @@ func (p *functionConfig) init(base *BaseTable) {
 		DefaultValue: "8",
 	}
 	p.AnalyzerRunnerConcurrency.Init(base.mgr)
+
+	p.PyUDFEnabled = ParamItem{
+		Key:          "function.pyUDF.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Export:       true,
+		Doc:          "Whether to enable the embedded PyUDF runtime in processes that use PyUDF. Restart is required after changing this value.",
+	}
+	p.PyUDFEnabled.Init(base.mgr)
+
+	p.PyUDFLoadTimeout = ParamItem{
+		Key:          "function.pyUDF.loadTimeout",
+		Version:      "3.0.0",
+		DefaultValue: "30s",
+		Export:       true,
+		Doc:          "Timeout for loading a PyUDF wheel and initializing its UDF instances. Changes take effect for subsequent resource loads.",
+	}
+	p.PyUDFLoadTimeout.Init(base.mgr)
 }
 
 func (p *functionConfig) GetTextEmbeddingProviderConfig(providerName string) map[string]string {
