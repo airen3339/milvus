@@ -2494,7 +2494,7 @@ func (node *Proxy) Insert(ctx context.Context, request *milvuspb.InsertRequest) 
 		idAllocator:     node.rowIDAllocator,
 		chMgr:           node.chMgr,
 		schemaTimestamp: request.SchemaTimestamp,
-		idempotencyKey:  request.GetIdempotencyKey(),
+		idempotencyKey:  GetIdempotencyKeyFromContext(ctx),
 	}
 
 	constructFailedResponse := func(err error) *milvuspb.MutationResult {
