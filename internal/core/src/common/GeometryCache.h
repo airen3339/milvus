@@ -49,7 +49,7 @@ class SimpleGeometryCache {
                 // Create geometry with cache's context
                 geometries_.emplace_back(ctx, wkb_data, size);
             } catch (const std::exception& e) {
-                ThrowInfo(UnexpectedError,
+                ThrowInfo(DataFormatBroken,
                           "Failed to construct geometry from WKB data: {}",
                           e.what());
             }

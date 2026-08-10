@@ -462,7 +462,7 @@ VectorDiskAnnIndex<T>::Build(const Config& config) {
         auto offsets =
             ReadDiskEmbListOffsets(local_chunk_manager, offsets_path);
         if (!offsets.has_value()) {
-            ThrowInfo(ErrorCode::UnexpectedError,
+            ThrowInfo(ErrorCode::DataFormatBroken,
                       fmt::format("Embedding list offsets file not found: {}",
                                   offsets_path));
         }
