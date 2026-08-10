@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 
+	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -23,7 +24,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type PrivilegeFunc func(ctx context.Context, req interface{}) (context.Context, error)
+type (
+	PrivilegeFunc       func(ctx context.Context, req interface{}) (context.Context, error)
+	StreamPrivilegeFunc func(ctx context.Context, fullMethod string) (context.Context, error)
+)
 
 const RBACRoleContextKey = hook.HookContextKeyType("rbac-role")
 
@@ -51,6 +55,23 @@ func UnaryServerInterceptor(privilegeFunc PrivilegeFunc) grpc.UnaryServerInterce
 			return nil, err
 		}
 		return handler(newCtx, req)
+	}
+}
+
+func StreamServerInterceptor(privilegeFunc StreamPrivilegeFunc) grpc.StreamServerInterceptor {
+	privilege.InitPrivilegeGroups()
+	return func(srv interface{}, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		newCtx, err := privilegeFunc(stream.Context(), info.FullMethod)
+		if err != nil {
+			hookutil.GetExtension().ReportAction(newCtx, nil, &milvuspb.BoolResponse{
+				Status: merr.Status(err),
+			}, err, info.FullMethod, hookutil.ActionAuthorize)
+			return err
+		}
+
+		wrapped := grpc_middleware.WrapServerStream(stream)
+		wrapped.WrappedContext = newCtx
+		return handler(srv, wrapped)
 	}
 }
 
@@ -207,6 +228,24 @@ func PrivilegeInterceptor(ctx context.Context, req interface{}) (context.Context
 
 	return ctx, status.Error(codes.PermissionDenied,
 		fmt.Sprintf("%s: permission deny to %s in the `%s` database", objectPrivilege, username, dbName))
+}
+
+func StreamPrivilegeInterceptor(ctx context.Context, fullMethod string) (context.Context, error) {
+	req, ok := streamPrivilegeRequest(fullMethod)
+	if !ok {
+		return ctx, nil
+	}
+	return PrivilegeInterceptor(ctx, req)
+}
+
+func streamPrivilegeRequest(fullMethod string) (interface{}, bool) {
+	switch fullMethod {
+	case milvuspb.MilvusService_CreateReplicateStream_FullMethodName,
+		milvuspb.MilvusService_DumpMessages_FullMethodName:
+		return &milvuspb.UpdateReplicateConfigurationRequest{}, true
+	default:
+		return nil, false
+	}
 }
 
 // isCurUserObject Determine whether it is an Object of type User that operates on its own user information,

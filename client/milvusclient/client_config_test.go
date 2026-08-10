@@ -12,7 +12,7 @@ func TestDialOptionsAlwaysIncludesDefaults(t *testing.T) {
 		DialOptions: []grpc.DialOption{grpc.WithAuthority("test")},
 	}}
 	opts := c.dialOptions()
-	// TLS/insecure (1) + DefaultGrpcOpts (len) + user option (1) + interceptors (2)
+	// TLS/insecure (1) + DefaultGrpcOpts (len) + user option (1) + unary/stream interceptors.
 	assert.True(t, len(opts) >= len(DefaultGrpcOpts)+1, "dialOptions should include DefaultGrpcOpts plus user options")
 }
 
