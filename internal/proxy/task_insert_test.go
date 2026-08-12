@@ -71,7 +71,7 @@ func TestRepackInsertDataForStreamingServicePreservesExplicitZeroSchemaVersion(t
 		},
 	}
 
-	// Idempotency disabled: no header decorator, so no key and no insert result.
+	// Idempotency disabled: no decoration, so no key property and no insert result.
 	msgs, err := repackInsertDataForStreamingService(context.Background(), []string{"ch"}, insertMsg, result, nil, 0, nil, nil)
 	assert.NoError(t, err)
 	assert.Len(t, msgs, 1)
@@ -80,20 +80,20 @@ func TestRepackInsertDataForStreamingServicePreservesExplicitZeroSchemaVersion(t
 	header := msg.Header()
 	assert.NotNil(t, header.SchemaVersion)
 	assert.Equal(t, int32(0), header.GetSchemaVersion())
-	assert.Empty(t, header.GetIdempotencyKey())
+	assert.Empty(t, message.IdempotencyKeyOf(msgs[0]))
 	_, ok := message.IdempotentInsertResultFromInsertHeader(header)
 	assert.False(t, ok)
 
-	// Idempotency enabled: the proxy decorator single-sources both the idempotency
-	// key and the per-write-unit insert result onto the insert header.
+	// Idempotency enabled: the proxy decoration single-sources both the idempotency
+	// key (message property) and the per-write-unit insert result (insert header).
 	it := &insertTask{idempotencyEnabled: true, idempotencyKey: "key-1", result: result}
-	msgs, err = repackInsertDataForStreamingService(context.Background(), []string{"ch"}, insertMsg, result, nil, 0, nil, it.idempotentInsertHeaderDecorator())
+	msgs, err = repackInsertDataForStreamingService(context.Background(), []string{"ch"}, insertMsg, result, nil, 0, nil, it.idempotentInsertDecoration())
 	assert.NoError(t, err)
 	assert.Len(t, msgs, 1)
 
 	msg = message.MustAsMutableInsertMessageV1(msgs[0])
 	header = msg.Header()
-	assert.Equal(t, "key-1", header.GetIdempotencyKey())
+	assert.Equal(t, "key-1", message.IdempotencyKeyOf(msgs[0]))
 	extra, ok := message.IdempotentInsertResultFromInsertHeader(header)
 	assert.True(t, ok)
 	assert.Equal(t, []uint32{0}, extra.GetRowOffsets())
@@ -131,7 +131,7 @@ func TestRepackInsertDataForStreamingServiceSplitIdempotentMessagesShareKey(t *t
 		nil,
 		0,
 		nil,
-		it.idempotentInsertHeaderDecorator(),
+		it.idempotentInsertDecoration(),
 	)
 	require.NoError(t, err)
 	require.Greater(t, len(msgs), 1)
@@ -174,7 +174,7 @@ func TestRepackInsertDataForStreamingServiceRejectsOversizedFinalIdempotentMessa
 		nil,
 		0,
 		nil,
-		it.idempotentInsertHeaderDecorator(),
+		it.idempotentInsertDecoration(),
 	)
 	require.NoError(t, err)
 	require.Len(t, withIdempotency, 1)
@@ -193,6 +193,7 @@ func TestRepackInsertDataForStreamingServiceRejectsOversizedFinalIdempotentMessa
 		nil,
 		0,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, withoutIdempotency, 1)
@@ -206,7 +207,7 @@ func TestRepackInsertDataForStreamingServiceRejectsOversizedFinalIdempotentMessa
 		nil,
 		0,
 		nil,
-		it.idempotentInsertHeaderDecorator(),
+		it.idempotentInsertDecoration(),
 	)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.Contains(t, err.Error(), "after adding streaming headers")
@@ -249,6 +250,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceValidatesOnlyIdempot
 		schema,
 		0,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, bodyOnly, 1)
@@ -265,6 +267,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceValidatesOnlyIdempot
 		schema,
 		0,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 	require.Len(t, withoutIdempotency, 1)
@@ -280,7 +283,8 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceValidatesOnlyIdempot
 		nil,
 		schema,
 		0,
-		it.idempotentInsertHeaderDecorator(),
+		nil,
+		it.idempotentInsertDecoration(),
 	)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	require.Contains(t, err.Error(), "after adding streaming headers")
@@ -327,7 +331,7 @@ func TestRepackInsertDataWithPartitionKeyForStreamingServiceSameVChannelMessages
 		schema,
 		0,
 		nil,
-		it.idempotentInsertHeaderDecorator(),
+		it.idempotentInsertDecoration(),
 	)
 	require.NoError(t, err)
 	require.Greater(t, len(msgs), 1)
@@ -405,7 +409,7 @@ func collectIdempotentRepackOffsets(t *testing.T, msgs []message.MutableMessage,
 		require.Equal(t, vchannel, raw.VChannel())
 		msg := message.MustAsMutableInsertMessageV1(raw)
 		header := msg.Header()
-		require.Equal(t, key, header.GetIdempotencyKey())
+		require.Equal(t, key, message.IdempotencyKeyOf(raw))
 		extra, ok := message.IdempotentInsertResultFromInsertHeader(header)
 		require.True(t, ok)
 		body := msg.MustBody()
