@@ -1221,6 +1221,8 @@ InitArrowFileSystem(milvus::storage::StorageConfig storage_config) {
         conf.tls_min_version = storage_config.tls_min_version;
         conf.use_crc32c_checksum = storage_config.use_crc32c_checksum;
     }
+    conf.iops_initial_rate = storage_config.iops_initial_rate;
+    conf.iops_max_rate = storage_config.iops_max_rate;
     return StorageV2FSCache::Instance().Get(conf);
 }
 

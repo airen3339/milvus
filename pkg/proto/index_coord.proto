@@ -251,6 +251,8 @@ message StorageConfig {
     uint32 max_connections = 16;
     string ssl_tls_min_version = 17;
     bool use_crc32c_checksum = 18;
+    optional uint32 iops_initial_rate = 19;
+    optional uint32 iops_max_rate = 20;
 }
 
 // Synchronously modify OptionalFieldInfo in index_cgo_msg.proto file

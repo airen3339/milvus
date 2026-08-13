@@ -44,6 +44,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/cdata"
 
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -260,6 +261,7 @@ func newCPluginContext(storagePluginContext *indexcgopb.StoragePluginContext) (*
 }
 
 func newCStorageConfig(storageConfig *indexpb.StorageConfig) (C.CStorageConfig, func()) {
+	initialRate, maxRate := storagecommon.GetStorageIopsConfig(storageConfig)
 	cStorageConfig := C.CStorageConfig{
 		address:                C.CString(storageConfig.GetAddress()),
 		bucket_name:            C.CString(storageConfig.GetBucketName()),
@@ -281,6 +283,8 @@ func newCStorageConfig(storageConfig *indexpb.StorageConfig) (C.CStorageConfig, 
 		max_connections:        C.uint32_t(storageConfig.GetMaxConnections()),
 		tls_min_version:        C.CString(tlsMinVersionForStorage(storageConfig.GetSslTlsMinVersion())),
 		use_crc32c_checksum:    C.bool(storageConfig.GetUseCrc32CChecksum()),
+		iops_initial_rate:      C.uint32_t(initialRate),
+		iops_max_rate:          C.uint32_t(maxRate),
 	}
 	return cStorageConfig, func() {
 		C.free(unsafe.Pointer(cStorageConfig.address))

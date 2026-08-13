@@ -145,22 +145,27 @@ func callWithTimeout(fn func(), timeoutHandler func(), timeout time.Duration) {
 
 func InitStorageV2FileSystem(params *paramtable.ComponentParam) error {
 	if params.CommonCfg.StorageType.GetValue() == "local" {
-		return InitLocalArrowFileSystem(params.LocalStorageCfg.Path.GetValue())
+		return initLocalArrowFileSystem(
+			params.LocalStorageCfg.Path.GetValue(),
+			params.CommonCfg.StorageIopsInitialRate.GetAsUint32(),
+			params.CommonCfg.StorageIopsMaxRate.GetAsUint32())
 	}
 	return InitRemoteArrowFileSystem(params)
 }
 
 func InitLocalArrowFileSystem(path string) error {
 	cRootPath := C.CString(path)
-	cStorageType := C.CString("local")
 	defer C.free(unsafe.Pointer(cRootPath))
-	defer C.free(unsafe.Pointer(cStorageType))
-	storageConfig := C.CStorageConfig{
-		root_path:    cRootPath,
-		storage_type: cStorageType,
-	}
-	status := C.InitArrowFileSystem(storageConfig)
-	return HandleCStatus(&status, "InitArrowFileSystem failed")
+	status := C.InitLocalArrowFileSystem(cRootPath)
+	return HandleCStatus(&status, "InitLocalArrowFileSystem failed")
+}
+
+func initLocalArrowFileSystem(path string, iopsInitialRate, iopsMaxRate uint32) error {
+	cRootPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cRootPath))
+	status := C.InitLocalArrowFileSystemWithIops(
+		cRootPath, C.uint32_t(iopsInitialRate), C.uint32_t(iopsMaxRate))
+	return HandleCStatus(&status, "InitLocalArrowFileSystem failed")
 }
 
 func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
@@ -211,6 +216,8 @@ func InitRemoteArrowFileSystem(params *paramtable.ComponentParam) error {
 		max_connections:        C.uint32_t(params.MinioCfg.MaxConnections.GetAsInt()),
 		tls_min_version:        cTLSMinVersion,
 		use_crc32c_checksum:    C.bool(params.MinioCfg.UseCRC32C.GetAsBool()),
+		iops_initial_rate:      C.uint32_t(params.CommonCfg.StorageIopsInitialRate.GetAsUint32()),
+		iops_max_rate:          C.uint32_t(params.CommonCfg.StorageIopsMaxRate.GetAsUint32()),
 	}
 
 	status := C.InitArrowFileSystem(storageConfig)

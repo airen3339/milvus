@@ -20,6 +20,14 @@ extern "C" {
 CStatus
 InitArrowFileSystem(CStorageConfig c_storage_config);
 
+CStatus
+InitLocalArrowFileSystem(const char* root_path);
+
+CStatus
+InitLocalArrowFileSystemWithIops(const char* root_path,
+                                 uint32_t iops_initial_rate,
+                                 uint32_t iops_max_rate);
+
 void
 CleanArrowFileSystem();
 

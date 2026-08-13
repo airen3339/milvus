@@ -18,6 +18,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -58,6 +59,8 @@ var (
 	PropertyFSMaxConnections      = C.GoString(C.loon_properties_fs_max_connections)
 	PropertyFSTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	PropertyFSUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
+	PropertyFSIopsInitialRate     = C.GoString(C.loon_properties_fs_iops_initial_rate)
+	PropertyFSIopsMaxRate         = C.GoString(C.loon_properties_fs_iops_max_rate)
 
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
@@ -180,6 +183,13 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
 	}
 
+	initialRate, maxRate := storagecommon.GetStorageIopsConfig(storageConfig)
+	keys = append(keys, PropertyFSIopsInitialRate, PropertyFSIopsMaxRate)
+	values = append(values,
+		strconv.FormatUint(uint64(initialRate), 10),
+		strconv.FormatUint(uint64(maxRate), 10),
+	)
+
 	// Add TLS min version (skip "default" — consistent with C++ layer filtering)
 	if v := storageConfig.GetSslTlsMinVersion(); v != "" && v != "default" {
 		keys = append(keys, PropertyFSTLSMinVersion)
@@ -297,10 +307,12 @@ type ExternalSpecContext struct {
 	MilvusTablePKMode MilvusTablePrimaryKeyMode
 }
 
-// injectExternalSpecProperties appends every external_spec-derived property
-// (extfs.<collectionID>.* and format-layer keys) onto an existing
-// LoonProperties via the C++ InjectExternalSpecProperties pipeline. No-op
-// when externalSource is empty.
+// injectExternalSpecProperties appends external filesystem and format-layer
+// properties onto an existing LoonProperties via the C++
+// InjectExternalSpecProperties pipeline. The external filesystem inherits
+// existing fs.iops_* values when present and otherwise uses the milvus-storage
+// defaults. external_spec supplies only its existing extfs and format fields.
+// No-op when externalSource is empty.
 func injectExternalSpecProperties(properties *C.LoonProperties, collectionID int64,
 	externalSource, externalSpec string,
 ) error {

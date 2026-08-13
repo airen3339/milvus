@@ -85,6 +85,7 @@ func NewPackedWriter(filePaths []string, schema *arrow.Schema, bufferSize int64,
 	}
 
 	if storageConfig != nil {
+		initialRate, maxRate := storagecommon.GetStorageIopsConfig(storageConfig)
 		cStorageConfig := C.CStorageConfig{
 			address:                C.CString(storageConfig.GetAddress()),
 			bucket_name:            C.CString(storageConfig.GetBucketName()),
@@ -106,6 +107,8 @@ func NewPackedWriter(filePaths []string, schema *arrow.Schema, bufferSize int64,
 			max_connections:        C.uint32_t(storageConfig.GetMaxConnections()),
 			tls_min_version:        C.CString(tlsMinVersionForStorage(storageConfig.GetSslTlsMinVersion())),
 			use_crc32c_checksum:    C.bool(storageConfig.GetUseCrc32CChecksum()),
+			iops_initial_rate:      C.uint32_t(initialRate),
+			iops_max_rate:          C.uint32_t(maxRate),
 		}
 		defer C.free(unsafe.Pointer(cStorageConfig.address))
 		defer C.free(unsafe.Pointer(cStorageConfig.bucket_name))

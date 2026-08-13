@@ -105,7 +105,11 @@ get_azure_storage_config() {
                           30000,
                           "",
                           false,
-                          100};
+                          100,
+                          "",
+                          false,
+                          DEFAULT_STORAGE_IOPS_INITIAL_RATE,
+                          DEFAULT_STORAGE_IOPS_MAX_RATE};
 }
 
 class StorageTest : public testing::Test {

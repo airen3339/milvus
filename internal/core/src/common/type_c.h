@@ -94,6 +94,8 @@ typedef struct CStorageConfig {
     uint32_t max_connections;
     const char* tls_min_version;
     bool use_crc32c_checksum;
+    uint32_t iops_initial_rate;
+    uint32_t iops_max_rate;
 } CStorageConfig;
 
 typedef struct CDiskWriteRateLimiterConfig {
