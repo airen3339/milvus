@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"unsafe"
 
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -96,6 +97,8 @@ var (
 	propMaxConnections      = C.GoString(C.loon_properties_fs_max_connections)
 	propTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	propUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
+	propIopsInitialRate     = C.GoString(C.loon_properties_fs_iops_initial_rate)
+	propIopsMaxRate         = C.GoString(C.loon_properties_fs_iops_max_rate)
 )
 
 // makePropertiesFromConfig builds C.LoonProperties from a StorageConfig.
@@ -169,6 +172,13 @@ func makePropertiesFromConfig(storageConfig *indexpb.StorageConfig) (C.LoonPrope
 		keys = append(keys, propMaxConnections)
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
 	}
+
+	initialRate, maxRate := storagecommon.GetStorageIopsConfig(storageConfig)
+	keys = append(keys, propIopsInitialRate, propIopsMaxRate)
+	values = append(values,
+		strconv.FormatUint(uint64(initialRate), 10),
+		strconv.FormatUint(uint64(maxRate), 10),
+	)
 
 	if v := storageConfig.GetSslTlsMinVersion(); v != "" && v != "default" {
 		keys = append(keys, propTLSMinVersion)
@@ -301,6 +311,7 @@ func PublishDefaultFilesystemMetrics() (*FilesystemMetrics, error) {
 			UseCrc32CChecksum: params.MinioCfg.UseCRC32C.GetAsBool(),
 		}
 	}
+	storagecommon.SetStorageIopsConfig(storageConfig, params)
 	return PublishFilesystemMetricsWithConfig(storageConfig)
 }
 

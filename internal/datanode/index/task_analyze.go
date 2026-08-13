@@ -122,6 +122,10 @@ func (at *analyzeTask) Execute(ctx context.Context) error {
 		SslTlsMinVersion:  at.req.GetStorageConfig().GetSslTlsMinVersion(),
 		UseCrc32CChecksum: at.req.GetStorageConfig().GetUseCrc32CChecksum(),
 	}
+	if config := at.req.GetStorageConfig(); config != nil {
+		storageConfig.IopsInitialRate = config.IopsInitialRate
+		storageConfig.IopsMaxRate = config.IopsMaxRate
+	}
 
 	numRowsMap := make(map[int64]int64)
 	segmentInsertFilesMap := make(map[int64]*clusteringpb.InsertFiles)

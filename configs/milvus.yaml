@@ -1077,6 +1077,9 @@ common:
   storageType: remote # please adjust in embedded Milvus: local, available values are [local, remote], value minio is deprecated, use remote instead
   storage:
     manifestTransactionRetryLimit: 10 # Maximum number of retry attempts for V3 storage manifest transaction commits on optimistic concurrency conflicts
+    iops:
+      initialRate: 2000 # Initial ObjectStore request rate used by the Lance AIMD limiter in milvus-storage. Must be greater than 0. Values above a positive maxRate are reduced to maxRate.
+      maxRate: 5000 # Maximum request rate allowed by the Lance AIMD limiter. Set to 0 to disable the ceiling. This is not a strict aggregate limit across all filesystem instances.
     stv2:
       splitSystemColumn:
         enabled: true # enable split system column policy in storage v2

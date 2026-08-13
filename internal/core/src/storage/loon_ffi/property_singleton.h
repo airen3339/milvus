@@ -59,11 +59,21 @@ class LoonFFIPropertiesSingleton {
     }
 
     void
-    Init(const char* root_path) {
+    InitLocal(const char* root_path) {
+        InitLocal(root_path,
+                  DEFAULT_STORAGE_IOPS_INITIAL_RATE,
+                  DEFAULT_STORAGE_IOPS_MAX_RATE);
+    }
+
+    void
+    InitLocal(const char* root_path,
+              uint32_t iops_initial_rate,
+              uint32_t iops_max_rate) {
         std::unique_lock lck(mutex_);
 
         if (properties_ == nullptr) {
-            properties_ = MakeInternalLocalProperies(root_path);
+            properties_ = MakeInternalLocalProperies(
+                root_path, iops_initial_rate, iops_max_rate);
             ApplyArrowReaderConfig(*properties_);
         }
     }

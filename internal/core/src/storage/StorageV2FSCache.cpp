@@ -58,6 +58,8 @@ StorageV2FSCache::Get(const Key& key) {
         props[PROPERTY_FS_TLS_MIN_VERSION] = key.tls_min_version;
     }
     props[PROPERTY_FS_USE_CRC32C_CHECKSUM] = key.use_crc32c_checksum;
+    props[PROPERTY_FS_IOPS_INITIAL_RATE] = key.iops_initial_rate;
+    props[PROPERTY_FS_IOPS_MAX_RATE] = key.iops_max_rate;
 
     LOG_INFO(
         "StorageV2FSCache::Get: address={}, bucket={}, root_path={}, "

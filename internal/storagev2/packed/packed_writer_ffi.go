@@ -75,6 +75,7 @@ func CreateStorageConfig() *indexpb.StorageConfig {
 			UseCrc32CChecksum: paramtable.Get().MinioCfg.UseCRC32C.GetAsBool(),
 		}
 	}
+	storagecommon.SetStorageIopsConfig(storageConfig, paramtable.Get())
 
 	return storageConfig
 }

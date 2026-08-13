@@ -283,6 +283,15 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
     milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
         .ApplyArrowReaderConfig(*properties_map);
 
+    milvus_storage::api::SetValue(
+        *properties_map,
+        PROPERTY_FS_IOPS_INITIAL_RATE,
+        std::to_string(c_storage_config.iops_initial_rate).c_str());
+    milvus_storage::api::SetValue(
+        *properties_map,
+        PROPERTY_FS_IOPS_MAX_RATE,
+        std::to_string(c_storage_config.iops_max_rate).c_str());
+
     return properties_map;
 }
 
@@ -540,6 +549,20 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
             properties[extfs_prefix + name] = std::string("false");
         }
     }
+
+    const auto inherit_iops_property = [&](const char* source_key,
+                                           const char* target_suffix,
+                                           uint32_t fallback) {
+        auto value = PropertyValueAsString(properties, source_key);
+        properties[extfs_prefix + target_suffix] =
+            value.value_or(std::to_string(fallback));
+    };
+    inherit_iops_property(PROPERTY_FS_IOPS_INITIAL_RATE,
+                          "iops_initial_rate",
+                          milvus::storage::DEFAULT_STORAGE_IOPS_INITIAL_RATE);
+    inherit_iops_property(PROPERTY_FS_IOPS_MAX_RATE,
+                          "iops_max_rate",
+                          milvus::storage::DEFAULT_STORAGE_IOPS_MAX_RATE);
 
     // Layer 0b: inherit process-level fs.* tuning. Position relative to the
     // later layers is arbitrary — none of these keys is in

@@ -129,6 +129,14 @@ get_storage_config(const milvus::proto::indexcgo::StorageConfig& config) {
     storage_config.max_connections = config.max_connections();
     storage_config.tls_min_version = std::string(config.ssl_tls_min_version());
     storage_config.use_crc32c_checksum = config.use_crc32c_checksum();
+    storage_config.iops_initial_rate =
+        config.has_iops_initial_rate()
+            ? config.iops_initial_rate()
+            : milvus::storage::DEFAULT_STORAGE_IOPS_INITIAL_RATE;
+    storage_config.iops_max_rate =
+        config.has_iops_max_rate()
+            ? config.iops_max_rate()
+            : milvus::storage::DEFAULT_STORAGE_IOPS_MAX_RATE;
     return storage_config;
 }
 

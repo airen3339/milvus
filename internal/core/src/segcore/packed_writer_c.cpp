@@ -87,6 +87,9 @@ NewPackedWriterWithStorageConfig(struct ArrowSchema* schema,
             c_storage_config.tls_min_version != nullptr
                 ? std::string(c_storage_config.tls_min_version)
                 : "",
+            c_storage_config.use_crc32c_checksum,
+            c_storage_config.iops_initial_rate,
+            c_storage_config.iops_max_rate,
         });
         if (!trueFs) {
             return milvus::FailureCStatus(

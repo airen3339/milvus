@@ -33,6 +33,8 @@ using DataType = milvus::DataType;
 using Timestamp = milvus::Timestamp;
 
 const int32_t MAGIC_NUM = 0xfffabc;
+constexpr uint32_t DEFAULT_STORAGE_IOPS_INITIAL_RATE = 2000;
+constexpr uint32_t DEFAULT_STORAGE_IOPS_MAX_RATE = 5000;
 
 enum StorageType {
     None = 0,
@@ -129,6 +131,8 @@ struct StorageConfig {
     uint32_t max_connections = 100;
     std::string tls_min_version = "";
     bool use_crc32c_checksum = false;
+    uint32_t iops_initial_rate = DEFAULT_STORAGE_IOPS_INITIAL_RATE;
+    uint32_t iops_max_rate = DEFAULT_STORAGE_IOPS_MAX_RATE;
 
     std::string
     ToString() const {
@@ -146,7 +150,8 @@ struct StorageConfig {
            << ", gcp_native_without_auth=" << std::boolalpha
            << gcp_native_without_auth << ", tls_min_version=" << tls_min_version
            << ", use_crc32c_checksum=" << std::boolalpha << use_crc32c_checksum
-           << "]";
+           << ", iops_initial_rate=" << iops_initial_rate
+           << ", iops_max_rate=" << iops_max_rate << "]";
 
         return ss.str();
     }
