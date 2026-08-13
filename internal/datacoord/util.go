@@ -408,6 +408,7 @@ func createStorageConfig() *indexpb.StorageConfig {
 		}
 	}
 
+	storagecommon.SetStorageIopsConfig(storageConfig, Params)
 	return storageConfig
 }
 
