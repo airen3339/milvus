@@ -2288,8 +2288,7 @@ func buildStructArrayFieldDataInternal(structSchema *schemapb.StructArrayFieldSc
 				FieldId:   sub.GetFieldID(),
 				Field: &schemapb.FieldData_Scalars{
 					Scalars: &schemapb.ScalarField{
-						ValidData: validData,
-						Data:      &schemapb.ScalarField_ArrayData{ArrayData: arrayArray},
+						Data: &schemapb.ScalarField_ArrayData{ArrayData: arrayArray},
 					},
 				},
 			})
@@ -2323,8 +2322,7 @@ func buildStructArrayFieldDataInternal(structSchema *schemapb.StructArrayFieldSc
 				FieldId:   sub.GetFieldID(),
 				Field: &schemapb.FieldData_Vectors{
 					Vectors: &schemapb.VectorField{
-						ValidData: validData,
-						Dim:       dim,
+						Dim: dim,
 						Data: &schemapb.VectorField_VectorArray{
 							VectorArray: vecArray,
 						},

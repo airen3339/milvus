@@ -2119,7 +2119,7 @@ func checkAndFlattenStructFieldData(schema *schemapb.CollectionSchema, insertMsg
 									return 0, merr.WrapErrParameterInvalidMsg("nil array data")
 								}
 								if subFieldSchema.GetElementNullable() {
-									return len(row.GetValidData()), nil
+									return len(typeutil.GetArrayElementValidData(row)), nil
 								}
 								switch subFieldSchema.GetElementType() {
 								case schemapb.DataType_Bool:
@@ -2182,7 +2182,7 @@ func checkAndFlattenStructFieldData(schema *schemapb.CollectionSchema, insertMsg
 									return 0, merr.WrapErrParameterInvalidMsg("payload length %d is not divisible by vector width %d", payloadLen, vectorWidth)
 								}
 								if subFieldSchema.GetElementNullable() {
-									return len(row.GetValidData()), nil
+									return len(typeutil.GetVectorArrayElementValidData(row)), nil
 								}
 								return payloadLen / vectorWidth, nil
 							},

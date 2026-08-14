@@ -1975,7 +1975,7 @@ func (data *VectorArrayFieldData) GetMemorySize() int {
 	var size int
 	for _, val := range data.Data {
 		size += GetVectorSize(val, data.ElementType)
-		size += binary.Size(val.GetValidData())
+		size += binary.Size(typeutil.GetVectorArrayElementValidData(val))
 	}
 	size += binary.Size(data.ValidData) + binary.Size(data.Nullable)
 	size += binary.Size(data.ElementNullable)
@@ -2067,7 +2067,7 @@ func (data *ArrayFieldData) GetMemorySize() int {
 	}
 	for _, val := range data.Data {
 		addScalarArraySize(val)
-		size += binary.Size(val.GetValidData())
+		size += binary.Size(typeutil.GetArrayElementValidData(val))
 	}
 	size += binary.Size(data.ValidData) + binary.Size(data.Nullable)
 	size += binary.Size(data.ElementNullable)

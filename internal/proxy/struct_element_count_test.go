@@ -415,7 +415,7 @@ func TestStructElementNullableFlattenFillAndValidate(t *testing.T) {
 
 	schemaInfo := mustNewSchemaInfo(schema)
 	require.NoError(t, fillFieldPropertiesOnly(insertMsg.FieldsData, schemaInfo))
-	require.NoError(t, newValidateUtil().Validate(insertMsg.FieldsData, schemaInfo.schemaHelper, 1))
+	require.NoError(t, newValidateUtil().Validate(insertMsg.FieldsData, schemaInfo.SchemaHelper, 1))
 
 	scalarArray := insertMsg.FieldsData[0].GetScalars().GetArrayData()
 	assert.Equal(t, int64(101), insertMsg.FieldsData[0].GetFieldId())

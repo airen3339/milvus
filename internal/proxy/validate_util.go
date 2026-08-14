@@ -494,7 +494,7 @@ func (v *validateUtil) fillWithValue(data []*schemapb.FieldData, schema *typeuti
 				if len(rowValidData) > 0 && !rowValidData[rowIdx] {
 					continue
 				}
-				elementValidData := row.GetValidData()
+				elementValidData := typeutil.GetArrayElementValidData(row)
 				switch rowData := row.GetData().(type) {
 				case *schemapb.ScalarField_BoolData:
 					rowData.BoolData.Data, err = fillWithNullValueImpl(rowData.BoolData.Data, elementValidData)
@@ -1108,7 +1108,7 @@ func (v *validateUtil) checkDoubleFieldData(field *schemapb.FieldData, fieldSche
 func (v *validateUtil) checkArrayElement(array *schemapb.ArrayArray, field *schemapb.FieldSchema) error {
 	data := array.GetData()
 	rowAt := func(i int) (*schemapb.ScalarField, []bool) {
-		return data[i], data[i].GetValidData()
+		return data[i], typeutil.GetArrayElementValidData(data[i])
 	}
 	return v.checkArrayElementRows(len(data), rowAt, field, field.GetElementNullable())
 }
@@ -1398,7 +1398,7 @@ func (v *validateUtil) checkArrayOfVectorFieldData(field *schemapb.FieldData, fi
 		if err != nil {
 			return err
 		}
-		validData := vector.GetValidData()
+		validData := typeutil.GetVectorArrayElementValidData(vector)
 		if fieldSchema.GetElementNullable() {
 			requireValidData := vectorCount > 0 || len(validData) > 0
 			if err := funcutil.ValidateNullableVectorCompactRows(
@@ -1474,7 +1474,7 @@ func verifyLengthPerRow[E interface{ ~string | ~[]byte }](strArr []E, maxLength 
 
 func verifyCapacityPerRow(arrayArray *schemapb.ArrayArray, maxCapacity int64, elementType schemapb.DataType, elementNullable bool) error {
 	for i, array := range arrayArray.GetData() {
-		arrayLen := len(array.GetValidData())
+		arrayLen := len(typeutil.GetArrayElementValidData(array))
 		if !elementNullable {
 			switch elementType {
 			case schemapb.DataType_Bool:
