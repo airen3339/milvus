@@ -821,6 +821,16 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
 
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalLocalProperies(const char* c_path) {
+    return MakeInternalLocalProperies(
+        c_path,
+        milvus::storage::DEFAULT_STORAGE_IOPS_INITIAL_RATE,
+        milvus::storage::DEFAULT_STORAGE_IOPS_MAX_RATE);
+}
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakeInternalLocalProperies(const char* c_path,
+                           uint32_t iops_initial_rate,
+                           uint32_t iops_max_rate) {
     auto properties_map = std::make_shared<milvus_storage::api::Properties>();
 
     milvus_storage::api::SetValue(
@@ -828,6 +838,13 @@ MakeInternalLocalProperies(const char* c_path) {
 
     milvus_storage::api::SetValue(
         *properties_map, PROPERTY_FS_ROOT_PATH, c_path);
+
+    milvus_storage::api::SetValue(*properties_map,
+                                  PROPERTY_FS_IOPS_INITIAL_RATE,
+                                  std::to_string(iops_initial_rate).c_str());
+    milvus_storage::api::SetValue(*properties_map,
+                                  PROPERTY_FS_IOPS_MAX_RATE,
+                                  std::to_string(iops_max_rate).c_str());
 
     return properties_map;
 }
