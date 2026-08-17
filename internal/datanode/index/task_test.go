@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -332,18 +331,20 @@ func (suite *AnalyzeTaskSuite) TestAnalyze() {
 	suite.NoError(err)
 }
 
-func (suite *AnalyzeTaskSuite) TestMaxConnectionsReachesAnalyze() {
+func (suite *AnalyzeTaskSuite) TestStorageConfigReachesAnalyze() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var capturedMaxConnections uint32
+	var capturedStorageConfig *clusteringpb.StorageConfig
 	patch := mockey.Mock(analyzecgowrapper.Analyze).To(
 		func(_ context.Context, info *clusteringpb.AnalyzeInfo, _ *indexcgopb.StoragePluginContext) (analyzecgowrapper.CodecAnalyze, error) {
-			capturedMaxConnections = info.GetStorageConfig().GetMaxConnections()
+			capturedStorageConfig = info.GetStorageConfig()
 			return nil, nil
 		}).Build()
 	defer patch.UnPatch()
 
+	initialRate := uint32(3000)
+	maxRate := uint32(0)
 	req := &workerpb.AnalyzeRequest{
 		TaskID:       suite.taskID,
 		CollectionID: suite.collectionID,
@@ -353,9 +354,11 @@ func (suite *AnalyzeTaskSuite) TestMaxConnectionsReachesAnalyze() {
 		FieldType:    schemapb.DataType_FloatVector,
 		Dim:          128,
 		StorageConfig: &indexpb.StorageConfig{
-			StorageType:    "minio",
-			RootPath:       "files",
-			MaxConnections: 237,
+			StorageType:     "minio",
+			RootPath:        "files",
+			MaxConnections:  237,
+			IopsInitialRate: &initialRate,
+			IopsMaxRate:     &maxRate,
 		},
 	}
 	task := &analyzeTask{
@@ -367,25 +370,14 @@ func (suite *AnalyzeTaskSuite) TestMaxConnectionsReachesAnalyze() {
 
 	err := task.Execute(ctx)
 	suite.NoError(err)
-	suite.Equal(uint32(237), capturedMaxConnections)
+	suite.NotNil(capturedStorageConfig)
+	suite.Equal(uint32(237), capturedStorageConfig.GetMaxConnections())
+	suite.NotNil(capturedStorageConfig.IopsInitialRate)
+	suite.NotNil(capturedStorageConfig.IopsMaxRate)
+	suite.Equal(initialRate, capturedStorageConfig.GetIopsInitialRate())
+	suite.Equal(uint32(0), capturedStorageConfig.GetIopsMaxRate())
 }
 
 func TestAnalyzeTaskSuite(t *testing.T) {
 	suite.Run(t, new(AnalyzeTaskSuite))
-}
-
-func TestBuildAnalyzeInfoPreservesIopsPresence(t *testing.T) {
-	initialRate := uint32(3000)
-	maxRate := uint32(0)
-	info := buildAnalyzeInfo(&workerpb.AnalyzeRequest{
-		StorageConfig: &indexpb.StorageConfig{
-			IopsInitialRate: &initialRate,
-			IopsMaxRate:     &maxRate,
-		},
-	})
-
-	assert.NotNil(t, info.GetStorageConfig().IopsInitialRate)
-	assert.NotNil(t, info.GetStorageConfig().IopsMaxRate)
-	assert.Equal(t, initialRate, info.GetStorageConfig().GetIopsInitialRate())
-	assert.Equal(t, uint32(0), info.GetStorageConfig().GetIopsMaxRate())
 }
