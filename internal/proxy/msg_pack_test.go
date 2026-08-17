@@ -101,12 +101,15 @@ func TestGenInsertMsgsByPartitionSplitsMultipleRows(t *testing.T) {
 	defer Params.Reset(Params.PulsarCfg.MaxMessageSize.Key)
 
 	insertMsg := newVarCharInsertMsgForPackTest(strings.Repeat("x", 300), strings.Repeat("y", 300))
-	msgs, _, err := genInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0, 1}, "test_channel", insertMsg, message.WALNamePulsar)
+	msgs, msgRowOffsets, err := genInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0, 1}, "test_channel", insertMsg, message.WALNamePulsar)
 	assert.NoError(t, err)
 	assert.Len(t, msgs, 2)
 	for _, msg := range msgs {
 		assert.Equal(t, uint64(1), msg.(*msgstream.InsertMsg).GetNumRows())
 	}
+	// Each split message reports the original request rows it carries, which is
+	// what the idempotent insert result is keyed on.
+	assert.Equal(t, [][]int{{0}, {1}}, msgRowOffsets)
 }
 
 func newVarCharInsertMsgForPackTest(rows ...string) *msgstream.InsertMsg {
@@ -152,11 +155,6 @@ func newVarCharInsertMsgForPackTest(rows ...string) *msgstream.InsertMsg {
 			Version:    msgpb.InsertDataVersion_ColumnBased,
 		},
 	}
-	msgs, msgRowOffsets, err := genInsertMsgsByPartition(context.Background(), 0, 1, "test_partition", []int{0}, "test_channel", insertMsg, message.WALNamePulsar)
-	assert.NoError(t, err)
-	assert.Len(t, msgs, 1)
-	assert.Equal(t, uint64(1), msgs[0].(*msgstream.InsertMsg).GetNumRows())
-	assert.Equal(t, [][]int{{0}}, msgRowOffsets)
 }
 
 func TestRepackInsertData(t *testing.T) {
