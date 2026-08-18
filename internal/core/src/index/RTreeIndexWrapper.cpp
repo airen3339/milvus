@@ -206,7 +206,7 @@ RTreeIndexWrapper::finish() {
         ofs.close();
         LOG_INFO("R-Tree meta written: {}.meta.json", index_path_);
     } catch (const std::exception& e) {
-        ThrowInfo(ErrorCode::UnexpectedError,
+        ThrowInfo(ErrorCode::FileWriteFailed,
                   fmt::format("Failed to write R-Tree files: {}", e.what()));
     }
 
@@ -242,7 +242,7 @@ RTreeIndexWrapper::load() {
 
         LOG_INFO("R-Tree index (Boost) loaded from {}", index_path_);
     } catch (const std::exception& e) {
-        ThrowInfo(ErrorCode::UnexpectedError,
+        ThrowInfo(ErrorCode::DataFormatBroken,
                   fmt::format("Failed to load R-Tree index from {}: {}",
                               index_path_,
                               e.what()));
