@@ -87,6 +87,16 @@ func lowerKey(key string) string {
 	return strings.ToLower(key)
 }
 
+// FormatKey is the identity a config key is stored and looked up under.
+// Callers that guard a specific key must compare against this rather than a
+// hand-rolled normalization: separators are stripped, not translated, so
+// "a.b.c", "a_b_c", "a/b/c" and "abc" are all the same key.
+//
+// Results are memoized in an unbounded map, so do not feed it an unbounded set
+// of distinct keys. Config keys are a fixed vocabulary; a caller normalizing
+// caller-supplied strings should bound them first.
+func FormatKey(key string) string { return formatKey(key) }
+
 func formatKey(key string) string {
 	if strings.HasPrefix(key, NotFormatPrefix) {
 		return key
