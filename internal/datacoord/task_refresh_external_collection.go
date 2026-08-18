@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -776,6 +777,17 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 	// Submit task to worker via unified task system
 	err = cluster.CreateRefreshExternalCollectionTask(nodeID, req)
 	if err != nil {
+		if errors.Is(err, merr.ErrServiceTooManyRequests) {
+			// The worker refused because its refresh worker pool is saturated.
+			// Nothing was accepted, so this is a retryable back-pressure signal,
+			// not a task failure: leave the state Init and let the scheduler
+			// back off and dispatch it again -- persisting Failed here would
+			// permanently kill a refresh that merely arrived while the node was
+			// busy.
+			log.Warn(ctx, "worker refused refresh task, retrying later", mlog.Err(err))
+			err = nil
+			return
+		}
 		log.Warn(ctx, "failed to create refresh task on worker", mlog.Err(err))
 		return
 	}

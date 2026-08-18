@@ -47,8 +47,18 @@ func newSingleCompactionPolicy(meta *meta, allocator allocator.Allocator, handle
 	return &singleCompactionPolicy{meta: meta, allocator: allocator, handler: handler}
 }
 
+// Enable follows configuration: the policy runs while either of its halves is
+// on -- merge (EnableAutoCompaction) or sort (EnableSortCompaction). With both
+// off it idles, and segments already published invisible simply wait: their
+// data is still served from the growing path, and the debt lives in segment
+// state, so re-enabling either half resumes the drain -- the sweep's invisible
+// half runs whenever the policy runs at all (see triggerSortCompaction). This
+// is the same behavior dataCoord.enableCompaction=false produces by stopping
+// the trigger manager outright, so idling here creates no state that switch
+// could not.
 func (policy *singleCompactionPolicy) Enable() bool {
-	return Params.DataCoordCfg.EnableAutoCompaction.GetAsBool()
+	return Params.DataCoordCfg.EnableAutoCompaction.GetAsBool() ||
+		Params.DataCoordCfg.EnableSortCompaction.GetAsBool()
 }
 
 func (policy *singleCompactionPolicy) Name() string {
@@ -92,13 +102,13 @@ func (policy *singleCompactionPolicy) triggerSegmentSortCompaction(
 	segmentID int64,
 ) CompactionView {
 	log := mlog.With(mlog.FieldSegmentID(segmentID))
-	if !Params.DataCoordCfg.EnableSortCompaction.GetAsBool() {
-		log.RatedInfo(ctx, rate.Limit(20), "stats task disabled, skip sort compaction")
-		return nil
-	}
 	segment := policy.meta.GetHealthySegment(ctx, segmentID)
 	if segment == nil {
 		log.Warn(ctx, "fail to apply triggerSegmentSortCompaction, segment not healthy")
+		return nil
+	}
+	if !sortCompactionAllowed(segment) {
+		log.RatedInfo(ctx, rate.Limit(20), "sort compaction disabled, skip sort compaction")
 		return nil
 	}
 
@@ -165,10 +175,6 @@ func (policy *singleCompactionPolicy) triggerSortCompaction(
 	collectionTTL time.Duration,
 ) ([]CompactionView, error) {
 	log := mlog.With(mlog.FieldCollectionID(collectionID))
-	if !Params.DataCoordCfg.EnableSortCompaction.GetAsBool() {
-		log.RatedInfo(ctx, rate.Limit(20), "stats task disabled, skip sort compaction")
-		return nil, nil
-	}
 	views := make([]CompactionView, 0)
 
 	collection, err := policy.handler.GetCollection(ctx, collectionID)
@@ -212,8 +218,11 @@ func (policy *singleCompactionPolicy) triggerSortCompaction(
 		}
 	}
 
+	// The invisible half above is owed work and drains regardless of the
+	// switch. This half is new work -- re-sorting segments that are already
+	// being served -- and is what the switch actually controls.
 	visibleSegments, ok := gbSegments[false]
-	if ok {
+	if ok && enableSortCompaction() {
 		for i, segment := range visibleSegments {
 			if i > Params.DataCoordCfg.SortCompactionTriggerCount.GetAsInt() {
 				break
@@ -268,6 +277,10 @@ func (policy *singleCompactionPolicy) triggerOneCollection(ctx context.Context, 
 	if err != nil {
 		log.Warn(ctx, "failed to apply singleCompactionPolicy, trigger sort compaction failed", mlog.Err(err))
 		return nil, nil, 0, err
+	}
+	if !Params.DataCoordCfg.EnableAutoCompaction.GetAsBool() {
+		log.RatedInfo(ctx, rate.Limit(20), "auto compaction disabled, sort compaction still applies")
+		return nil, sortViews, 0, nil
 	}
 	if !isCollectionAutoCompactionEnabled(collection) {
 		log.RatedInfo(ctx, rate.Limit(20), "collection auto compaction disabled")

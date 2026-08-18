@@ -389,8 +389,14 @@ func (c *importChecker) checkSortingJob(job ImportJob) {
 		log.Info(c.ctx, "import job stats done", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/stats", statsDuration))
 	}
 
-	// Skip stats stage if not enable stats or is l0 import.
-	if !enableSortCompaction() ||
+	// Whether this job sorts is decided by its plan, not by the live switch:
+	// planning consulted the switch once (see AssignSegments' caller) and
+	// preallocated the sorted segment IDs if so. Reading the switch here
+	// instead would break both toggle directions mid-import -- off would
+	// complete the job on origin segments that were published invisible, and
+	// on would index into sorted IDs that were never allocated.
+	tasks := c.importMeta.GetTaskBy(c.ctx, WithType(ImportTaskType), WithJob(job.GetJobID()))
+	if !importSortPlanned(tasks) ||
 		importutilv2.IsL0Import(job.GetOptions()) {
 		updateJobState(internalpb.ImportJobState_IndexBuilding, "")
 		return
@@ -401,7 +407,6 @@ func (c *importChecker) checkSortingJob(job ImportJob) {
 		taskCnt = 0
 		doneCnt = 0
 	)
-	tasks := c.importMeta.GetTaskBy(c.ctx, WithType(ImportTaskType), WithJob(job.GetJobID()))
 	for _, task := range tasks {
 		originSegmentIDs := task.(*importTask).GetSegmentIDs()
 		sortSegmentIDs := task.(*importTask).GetSortedSegmentIDs()
@@ -459,8 +464,10 @@ func (c *importChecker) checkIndexBuildingJob(job ImportJob) {
 		return t.(*importTask).GetSortedSegmentIDs()
 	})
 
+	// No sorted IDs planned means the job was planned without a sort stage;
+	// its origin segments are the ones being indexed and served.
 	targetSegmentIDs := statsSegmentIDs
-	if !enableSortCompaction() {
+	if len(statsSegmentIDs) == 0 {
 		targetSegmentIDs = originSegmentIDs
 	}
 

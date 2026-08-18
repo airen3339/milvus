@@ -4870,3 +4870,96 @@ func TestGarbageCollector_removeDroppedSegmentFiles_JSONStatsV2(t *testing.T) {
 	assert.Contains(t, removed, expectedJSON)
 	assert.Contains(t, removed, indexFile)
 }
+
+// The only reclaim path clustering partition-stats objects have, and the one
+// place in this PR that deletes data. Both sources of a live reference must
+// hold it back: the partition-stats records, and a segment carrying the version
+// it was clustered into -- a segment can outlive the record that produced it,
+// and the delegator prunes with what the segment says.
+func TestGarbageCollector_recycleUnusedPartitionStatsFiles(t *testing.T) {
+	const collectionID, partitionID = int64(100), int64(200)
+	vchannel := "by-dev-rootcoord-dml_0_100v0"
+
+	segments := NewSegmentsInfo()
+	segments.SetSegment(1, &SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+		ID:                    1,
+		CollectionID:          collectionID,
+		PartitionID:           partitionID,
+		InsertChannel:         vchannel,
+		PartitionStatsVersion: 20,
+	}})
+	m := &meta{
+		segments: segments,
+		partitionStatsMeta: &partitionStatsMeta{
+			partitionStatsInfos: map[string]map[int64]*partitionStatsInfo{
+				vchannel: {
+					partitionID: {infos: map[int64]*datapb.PartitionStatsInfo{
+						10: {CollectionID: collectionID, PartitionID: partitionID, VChannel: vchannel, Version: 10},
+					}},
+				},
+			},
+		},
+	}
+
+	prefix := "root/part_stats/"
+	object := func(version int64, age time.Duration) *storage.ChunkObjectInfo {
+		return &storage.ChunkObjectInfo{
+			FilePath:   fmt.Sprintf("%s%d/%d/%s/%d", prefix, collectionID, partitionID, vchannel, version),
+			ModifyTime: time.Now().Add(-age),
+		}
+	}
+
+	removed := make([]string, 0)
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().RootPath().Return("root")
+	cm.EXPECT().WalkWithPrefix(mock.Anything, prefix, true, mock.Anything).RunAndReturn(
+		func(ctx context.Context, s string, b bool, walk storage.ChunkObjectWalkFunc) error {
+			walk(object(10, time.Hour))    // referenced by a partition stats record
+			walk(object(20, time.Hour))    // referenced by a segment's PartitionStatsVersion
+			walk(object(30, time.Hour))    // referenced by nothing -- the abandoned attempt
+			walk(object(40, time.Second))  // unreferenced but too fresh: may still be being written
+			walk(&storage.ChunkObjectInfo{ // unparseable: never guessed at
+				FilePath:   prefix + "100/200/" + vchannel,
+				ModifyTime: time.Now().Add(-time.Hour),
+			})
+			return nil
+		})
+	cm.EXPECT().Remove(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, s string) error {
+		removed = append(removed, s)
+		return nil
+	}).Maybe()
+
+	gc := newGarbageCollector(m, nil, GcOption{cli: cm, missingTolerance: time.Minute})
+	defer gc.option.removeObjectPool.Release()
+	gc.recycleUnusedPartitionStatsFiles(context.TODO(), nil)
+	gc.option.removeObjectPool.Release()
+
+	assert.Equal(t, []string{object(30, 0).FilePath}, removed,
+		"only the version no metadata references, and only once it is past the grace period")
+}
+
+// This parser decides what gets deleted, so anything that is not exactly the
+// documented shape has to be an error rather than a best guess.
+func TestParsePartitionStatsPath(t *testing.T) {
+	prefix := "root/part_stats/"
+	collectionID, partitionID, vchannel, version, err := parsePartitionStatsPath(prefix, prefix+"1/2/ch-1/3")
+	assert.NoError(t, err)
+	assert.EqualValues(t, 1, collectionID)
+	assert.EqualValues(t, 2, partitionID)
+	assert.Equal(t, "ch-1", vchannel)
+	assert.EqualValues(t, 3, version)
+
+	for name, filePath := range map[string]string{
+		"outside the prefix":      "other/1/2/ch-1/3",
+		"too few components":      prefix + "1/2/ch-1",
+		"too many components":     prefix + "1/2/ch-1/3/4",
+		"collection not a number": prefix + "a/2/ch-1/3",
+		"partition not a number":  prefix + "1/b/ch-1/3",
+		"version not a number":    prefix + "1/2/ch-1/c",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, _, err := parsePartitionStatsPath(prefix, filePath)
+			assert.Error(t, err)
+		})
+	}
+}

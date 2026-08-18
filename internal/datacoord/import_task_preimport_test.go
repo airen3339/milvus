@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	taskcommon "github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
@@ -203,8 +204,17 @@ func TestPreImportTask_QueryTaskOnWorker(t *testing.T) {
 		err = im.AddTask(context.TODO(), task)
 		assert.NoError(t, err)
 
+		// A pre-import attempt is safe to re-dispatch -- it allocates nothing that
+		// a second attempt could collide with -- so any failed query resets it to
+		// Pending, transport error included.
 		cluster := session.NewMockCluster(t)
-		cluster.EXPECT().QueryPreImport(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+		cluster.EXPECT().QueryPreImport(mock.Anything, mock.Anything).Return(nil, errors.New("mock err")).Once()
+		task.QueryTaskOnWorker(cluster)
+		assert.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
+
+		// And likewise when the node is gone.
+		cluster.EXPECT().QueryPreImport(mock.Anything, mock.Anything).
+			Return(nil, merr.WrapErrNodeNotFound(7)).Once()
 		task.QueryTaskOnWorker(cluster)
 		assert.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
 	})

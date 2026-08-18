@@ -371,6 +371,7 @@ func (gc *garbageCollector) work(ctx context.Context) {
 			gc.recycleUnusedIndexes(ctx, signal)
 			gc.recycleUnusedSegIndexes(ctx, signal)
 			gc.recycleUnusedAnalyzeFiles(ctx, signal)
+			gc.recycleUnusedPartitionStatsFiles(ctx, signal)
 			gc.recycleUnusedTextIndexFiles(ctx, signal)
 			gc.recycleUnusedJSONIndexFiles(ctx, signal)
 			gc.recycleUnusedJSONStatsFiles(ctx, signal)
@@ -1729,6 +1730,134 @@ func (gc *garbageCollector) recycleUnusedAnalyzeFiles(ctx context.Context, signa
 		}
 		mlog.Info(ctx, "analyze stats files recycle success", mlog.Int64("taskID", taskID))
 	}
+}
+
+// recycleUnusedPartitionStatsFiles removes clustering-compaction partition-stats
+// objects that no metadata references any more.
+//
+// Layout: {rootPath}/part_stats/{collectionID}/{partitionID}/{vchannel}/{version},
+// where version is the planID of the clustering attempt that wrote it.
+//
+// This is the only reclaim path these objects have:
+//
+//   - the binlog orphan scan cannot cover them, because it resolves a segment ID
+//     out of the path and this layout carries none;
+//   - compactionInspector.cleanPartitionStats only walks versions that reached
+//     meta, and a PartitionStatsInfo is persisted on completion only. An attempt
+//     abandoned before it completes therefore leaves an object that no metadata
+//     ever referenced, and nothing used to delete it.
+//
+// The delete rule mirrors the orphan scan: a version meta does not know about is
+// garbage, subject to the same missingTolerance grace so an object still being
+// written is never taken. The versions cleanPartitionStats deliberately retains
+// are in meta, so they are never candidates here.
+func (gc *garbageCollector) recycleUnusedPartitionStatsFiles(ctx context.Context, signal <-chan gcCmd) {
+	start := time.Now()
+	logger := mlog.With(mlog.String("gcName", "recycleUnusedPartitionStatsFiles"), mlog.Time("startAt", start))
+	logger.Info(ctx, "start recycleUnusedPartitionStatsFiles...")
+	total, removed := 0, atomic.NewInt32(0)
+	defer func() {
+		logger.Info(ctx, "recycleUnusedPartitionStatsFiles done",
+			mlog.Int("total", total),
+			mlog.Int32("removed", removed.Load()),
+			mlog.Duration("timeCost", time.Since(start)))
+	}()
+
+	statsKey := func(collectionID, partitionID int64, vchannel string, version int64) string {
+		return fmt.Sprintf("%d/%d/%s/%d", collectionID, partitionID, vchannel, version)
+	}
+
+	// Referenced versions come from two places and both must be honored. The
+	// partition-stats records are the primary source, but a segment carries the
+	// version it was clustered into independently, and the delegator prunes with
+	// it (see PartitionStatsVersion). A segment can outlive the record that
+	// produced it, and deleting the file a live segment still points at would
+	// silently break pruning -- so this errs toward keeping.
+	referenced := typeutil.NewSet[string]()
+	for _, info := range gc.meta.GetPartitionStatsMeta().ListAllPartitionStatsInfos() {
+		referenced.Insert(statsKey(info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel(), info.GetVersion()))
+	}
+	for _, segment := range gc.meta.SelectSegments(ctx, SegmentFilterFunc(func(info *SegmentInfo) bool {
+		return info.GetPartitionStatsVersion() != 0
+	})) {
+		referenced.Insert(statsKey(segment.GetCollectionID(), segment.GetPartitionID(),
+			segment.GetInsertChannel(), segment.GetPartitionStatsVersion()))
+	}
+
+	prefix := path.Join(gc.option.cli.RootPath(), common.PartitionStatsPath) + "/"
+	futures := make([]*conc.Future[struct{}], 0)
+	err := gc.option.cli.WalkWithPrefix(ctx, prefix, true, func(chunkInfo *storage.ChunkObjectInfo) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		total++
+		gc.ackSignal(signal)
+
+		if time.Since(chunkInfo.ModifyTime) <= gc.option.missingTolerance {
+			return true
+		}
+
+		collectionID, partitionID, vchannel, version, err := parsePartitionStatsPath(prefix, chunkInfo.FilePath)
+		if err != nil {
+			logger.Warn(ctx, "garbageCollector recycleUnusedPartitionStatsFiles parse path failed",
+				mlog.String("filePath", chunkInfo.FilePath), mlog.Err(err))
+			return true
+		}
+		if gc.collectionGCPaused(collectionID) {
+			return true
+		}
+		if referenced.Contain(statsKey(collectionID, partitionID, vchannel, version)) {
+			return true
+		}
+
+		file := chunkInfo.FilePath
+		futures = append(futures, gc.option.removeObjectPool.Submit(func() (struct{}, error) {
+			if err := gc.option.cli.Remove(ctx, file); err != nil {
+				logger.Warn(ctx, "garbageCollector recycleUnusedPartitionStatsFiles remove file failed",
+					mlog.String("file", file), mlog.Err(err))
+				return struct{}{}, err
+			}
+			logger.Info(ctx, "garbageCollector recycleUnusedPartitionStatsFiles removed unreferenced partition stats",
+				mlog.String("file", file),
+				mlog.Int64("collectionID", collectionID),
+				mlog.Int64("partitionID", partitionID),
+				mlog.String("vchannel", vchannel),
+				mlog.Int64("version", version))
+			removed.Inc()
+			return struct{}{}, nil
+		}))
+		return true
+	})
+	if err != nil {
+		logger.Warn(ctx, "garbageCollector recycleUnusedPartitionStatsFiles walk failed", mlog.Err(err))
+	}
+	if err := conc.BlockOnAll(futures...); err != nil {
+		logger.Warn(ctx, "some task failure in remove object pool", mlog.Err(err))
+	}
+}
+
+// parsePartitionStatsPath splits {prefix}{collectionID}/{partitionID}/{vchannel}/{version}.
+// A vchannel never contains a slash, so the shape is exact and anything else is
+// rejected rather than guessed at -- this function decides what gets deleted.
+func parsePartitionStatsPath(prefix, filePath string) (collectionID, partitionID int64, vchannel string, version int64, err error) {
+	rel := strings.TrimPrefix(filePath, prefix)
+	if rel == filePath {
+		return 0, 0, "", 0, merr.WrapErrParameterInvalidMsg("path %s is not under %s", filePath, prefix)
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts) != 4 {
+		return 0, 0, "", 0, merr.WrapErrParameterInvalidMsg("unexpected partition stats path %s", filePath)
+	}
+	if collectionID, err = strconv.ParseInt(parts[0], 10, 64); err != nil {
+		return 0, 0, "", 0, err
+	}
+	if partitionID, err = strconv.ParseInt(parts[1], 10, 64); err != nil {
+		return 0, 0, "", 0, err
+	}
+	if version, err = strconv.ParseInt(parts[3], 10, 64); err != nil {
+		return 0, 0, "", 0, err
+	}
+	return collectionID, partitionID, parts[2], version, nil
 }
 
 // recycleUnusedTextIndexFiles load meta file info and compares OSS keys

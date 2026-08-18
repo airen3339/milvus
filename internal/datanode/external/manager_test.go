@@ -396,8 +396,12 @@ func TestExternalCollectionManager_MultipleTasksConcurrent(t *testing.T) {
 			}, nil
 		}
 
-		err := manager.SubmitTask(clusterID, req, taskFunc)
-		assert.NoError(t, err)
+		// SubmitTask refuses when all workers are busy; in production DataCoord
+		// retries the dispatch with backoff. Model that here instead of assuming
+		// the old blocking-submit behavior.
+		require.Eventually(t, func() bool {
+			return manager.SubmitTask(clusterID, req, taskFunc) == nil
+		}, 5*time.Second, 10*time.Millisecond)
 	}
 
 	require.Eventually(t, func() bool {
@@ -500,4 +504,59 @@ func TestExternalCollectionManager_DeleteNonExistent(t *testing.T) {
 	// Try to delete non-existent task
 	info := manager.Delete(clusterID, taskID)
 	assert.Nil(t, info)
+}
+
+// A saturated pool is normal operation -- refreshes are long external scans --
+// and the caller is a DataCoord RPC handler. Blocking it past the RPC deadline
+// made DataCoord give up on a task this node would still run later; the manager
+// must refuse instead, with the registration rolled back so the retry can
+// re-register cleanly.
+func TestExternalCollectionManager_SubmitTask_RefusesWhenPoolSaturated(t *testing.T) {
+	ctx := context.Background()
+	manager := NewExternalCollectionManager(ctx, 1)
+	defer manager.Close()
+
+	clusterID := "test-cluster"
+	block := make(chan struct{})
+	started := make(chan struct{})
+
+	// Occupy the single worker with a long-running refresh.
+	err := manager.SubmitTask(clusterID, &datapb.RefreshExternalCollectionTaskRequest{TaskID: 1},
+		func(ctx context.Context) (*datapb.RefreshExternalCollectionTaskResponse, error) {
+			close(started)
+			<-block
+			return &datapb.RefreshExternalCollectionTaskResponse{State: indexpb.JobState_JobStateFinished}, nil
+		})
+	require.NoError(t, err)
+	<-started
+
+	// The next submission must fail fast, not park the RPC handler.
+	returned := make(chan error, 1)
+	go func() {
+		returned <- manager.SubmitTask(clusterID, &datapb.RefreshExternalCollectionTaskRequest{TaskID: 2},
+			func(ctx context.Context) (*datapb.RefreshExternalCollectionTaskResponse, error) {
+				t.Error("the refused task must not run")
+				return nil, nil
+			})
+	}()
+	select {
+	case err := <-returned:
+		require.Error(t, err, "a saturated pool must refuse, not accept")
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubmitTask blocked on a saturated pool")
+	}
+
+	// The refused task's registration must be rolled back, or the retry would
+	// hit the duplicate-dispatch path and be silently treated as running.
+	assert.Nil(t, manager.Get(clusterID, 2),
+		"a refused submission must not leave a registered task behind")
+
+	// Once the worker frees, the retry succeeds end to end.
+	close(block)
+	require.Eventually(t, func() bool {
+		return manager.SubmitTask(clusterID, &datapb.RefreshExternalCollectionTaskRequest{TaskID: 2},
+			func(ctx context.Context) (*datapb.RefreshExternalCollectionTaskResponse, error) {
+				return &datapb.RefreshExternalCollectionTaskResponse{State: indexpb.JobState_JobStateFinished}, nil
+			}) == nil
+	}, 5*time.Second, 20*time.Millisecond, "the retry must succeed once a worker frees")
 }

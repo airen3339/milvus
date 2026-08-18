@@ -1361,3 +1361,21 @@ func TestImportUtil_ValidateMaxImportJobExceed(t *testing.T) {
 		assert.Contains(t, err.Error(), "The number of jobs has reached the limit")
 	})
 }
+
+// Whether an import job sorts is decided by its plan -- the preallocated
+// sorted segment IDs -- never by the live switch. Reading the switch would
+// break both toggle directions mid-import: off completes the job on origin
+// segments published invisible, on demands sorted IDs that were never
+// allocated (checkSortingJob indexes into them positionally).
+func TestImportSortPlanned(t *testing.T) {
+	mk := func(sortedIDs []int64) ImportTask {
+		task := &importTask{}
+		task.task.Store(&datapb.ImportTaskV2{SortedSegmentIDs: sortedIDs})
+		return task
+	}
+	assert.False(t, importSortPlanned(nil))
+	assert.False(t, importSortPlanned([]ImportTask{mk(nil)}))
+	assert.True(t, importSortPlanned([]ImportTask{mk([]int64{7})}))
+	assert.True(t, importSortPlanned([]ImportTask{mk(nil), mk([]int64{7})}),
+		"one task planned with a sort stage commits the job to it")
+}

@@ -525,9 +525,8 @@ func getImportingProgress(ctx context.Context, jobID int64, importMeta ImportMet
 }
 
 func getStatsProgress(ctx context.Context, jobID int64, importMeta ImportMeta, meta *meta) float32 {
-	if !enableSortCompaction() {
-		return 1
-	}
+	// Planned-without-a-sort-stage jobs fall out through the len == 0 check
+	// below; the live switch is deliberately not consulted (see checkSortingJob).
 	tasks := importMeta.GetTaskBy(ctx, WithJob(jobID), WithType(ImportTaskType))
 	targetSegmentIDs := lo.FlatMap(tasks, func(t ImportTask, _ int) []int64 {
 		return t.(*importTask).GetSortedSegmentIDs()
@@ -545,6 +544,17 @@ func getStatsProgress(ctx context.Context, jobID int64, importMeta ImportMeta, m
 	return float32(doneCnt) / float32(len(targetSegmentIDs))
 }
 
+// importSortPlanned reports whether this job's tasks were planned with a sort
+// stage. Planning reads the sort-compaction switch exactly once, when the
+// sorted segment IDs are preallocated; every later stage reads the plan, so a
+// switch flipped mid-import can neither strand invisible origin segments nor
+// demand sorted IDs that were never allocated.
+func importSortPlanned(tasks []ImportTask) bool {
+	return lo.SomeBy(tasks, func(t ImportTask) bool {
+		return len(t.(*importTask).GetSortedSegmentIDs()) > 0
+	})
+}
+
 func getIndexBuildingProgress(ctx context.Context, jobID int64, importMeta ImportMeta, meta *meta) float32 {
 	job := importMeta.GetJob(ctx, jobID)
 	if !Params.DataCoordCfg.WaitForIndex.GetAsBool() {
@@ -560,7 +570,7 @@ func getIndexBuildingProgress(ctx context.Context, jobID int64, importMeta Impor
 	if len(originSegmentIDs) == 0 {
 		return 1
 	}
-	if !enableSortCompaction() {
+	if len(targetSegmentIDs) == 0 {
 		targetSegmentIDs = originSegmentIDs
 	}
 	unindexed := meta.indexMeta.GetUnindexedSegments(job.GetCollectionID(), targetSegmentIDs)

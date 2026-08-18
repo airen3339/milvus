@@ -46,7 +46,7 @@ func TestIndexInspector_inspect(t *testing.T) {
 	t.Run("normal test", func(t *testing.T) {
 		ctx := context.Background()
 		notifyChan := make(chan int64, 1)
-		scheduler := task.NewMockGlobalScheduler(t)
+		scheduler := newOwnershipScheduler(t)
 		alloc := allocator.NewMockAllocator(t)
 		handler := NewNMockHandler(t)
 		storage := mocks.NewChunkManager(t)
@@ -139,7 +139,7 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newOwnershipScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
@@ -211,7 +211,7 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 	defer pt.Reset(scalarKey)
 
 	ctx := context.Background()
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newOwnershipScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
@@ -266,7 +266,7 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 func TestIndexInspector_isExternalCollection(t *testing.T) {
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newOwnershipScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -325,7 +325,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newOwnershipScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)
@@ -381,6 +381,39 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 		assert.True(t, m.indexMeta.IsUnIndexedSegment(2, 1))
 	})
 
+	t.Run("invisible unsorted segment waits for its sort even with the switch off", func(t *testing.T) {
+		// The segment was published invisible while sorting was on: it is owed
+		// a sort (the sweep drains it regardless of the switch), and the sorted
+		// replacement is what gets indexed. Indexing the original here would be
+		// wasted work racing that sort.
+		paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key, "false")
+		defer paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key, "true")
+
+		m.collections.Insert(3, &collectionInfo{
+			ID: 3,
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{Name: "pk", FieldID: 100, DataType: schemapb.DataType_Int64},
+				},
+			},
+		})
+		segment := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:           4,
+				CollectionID: 3,
+				State:        commonpb.SegmentState_Flushed,
+				IsSorted:     false,
+				IsInvisible:  true,
+			},
+		}
+		m.segments.SetSegment(segment.GetID(), segment)
+
+		err := inspector.createIndexesForSegment(ctx, segment)
+		assert.NoError(t, err)
+		assert.True(t, m.indexMeta.IsUnIndexedSegment(3, 4),
+			"no index may be created for a segment whose sort is still owed")
+	})
+
 	t.Run("external unsorted segment is not skipped", func(t *testing.T) {
 		m.collections.Insert(2, &collectionInfo{
 			ID: 2,
@@ -422,7 +455,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newOwnershipScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := NewNMockHandler(t)
 	storage := mocks.NewChunkManager(t)
@@ -489,7 +522,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
-	scheduler := task.NewMockGlobalScheduler(t)
+	scheduler := newOwnershipScheduler(t)
 	alloc := allocator.NewMockAllocator(t)
 	handler := NewNMockHandler(t)
 	storageCli := mocks.NewChunkManager(t)

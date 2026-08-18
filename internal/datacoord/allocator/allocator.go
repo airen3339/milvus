@@ -55,6 +55,12 @@ func NewRootCoordAllocator(mixCoord types.MixCoord) Allocator {
 // AllocTimestamp allocates a Timestamp
 // invoking RootCoord `AllocTimestamp`
 func (alloc *rootCoordAllocator) AllocTimestamp(ctx context.Context) (typeutil.Timestamp, error) {
+	// Bound the RPC here, at the source, so no caller can park on a hung
+	// coordinator -- several call with only a lifetime context. Deriving from
+	// the caller's context keeps its cancellation; 5s matches AllocN and is
+	// generous for an allocation a healthy coordinator answers in microseconds.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	resp, err := alloc.mixCoord.AllocTimestamp(ctx, &rootcoordpb.AllocTimestampRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_RequestTSO),
@@ -70,6 +76,9 @@ func (alloc *rootCoordAllocator) AllocTimestamp(ctx context.Context) (typeutil.T
 
 // AllocID allocates an `UniqueID` from RootCoord, invoking AllocID grpc
 func (alloc *rootCoordAllocator) AllocID(ctx context.Context) (typeutil.UniqueID, error) {
+	// Same bound as AllocTimestamp, for the same reason.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	resp, err := alloc.mixCoord.AllocID(ctx, &rootcoordpb.AllocIDRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_RequestID),

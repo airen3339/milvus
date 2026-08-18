@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -285,8 +286,21 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 		err = im.AddTask(context.TODO(), task)
 		assert.NoError(t, err)
 
+		// Unlike a compaction plan, an import attempt is safe to re-dispatch:
+		// AssembleImportRequest allocates a fresh segment ID range on every
+		// CreateTaskOnWorker, so a second attempt shares no object key with the
+		// first. A failed query therefore just resets the task to Pending.
 		cluster := session.NewMockCluster(t)
-		cluster.EXPECT().QueryImport(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+		cluster.EXPECT().QueryImport(mock.Anything, mock.Anything).Return(nil, errors.New("mock err")).Once()
+		task.QueryTaskOnWorker(cluster)
+		assert.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())
+
+		// The reset is best effort: when persisting it fails the in-memory state
+		// is left alone and the next round tries again.
+		taskProto.State = datapb.ImportTaskStateV2_InProgress
+		task.task.Store(taskProto)
+		cluster.EXPECT().QueryImport(mock.Anything, mock.Anything).
+			Return(nil, merr.WrapErrNodeNotFound(7)).Once()
 		catalog = mocks.NewDataCoordCatalog(t)
 		catalog.EXPECT().SaveImportTask(mock.Anything, mock.Anything).Return(errors.New("mock err"))
 		im.(*importMeta).catalog = catalog
@@ -346,7 +360,7 @@ func TestImportTask_QueryTaskOnWorker(t *testing.T) {
 		})
 
 		cluster := session.NewMockCluster(t)
-		cluster.EXPECT().QueryImport(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+		cluster.EXPECT().QueryImport(mock.Anything, mock.Anything).Return(nil, merr.WrapErrNodeNotFound(7))
 		task.QueryTaskOnWorker(cluster)
 
 		assert.Equal(t, datapb.ImportTaskStateV2_Pending, task.GetState())

@@ -5464,6 +5464,7 @@ type dataCoordConfig struct {
 	IndexBasedCompaction                   ParamItem `refreshable:"true"`
 	CompactionTaskPrioritizer              ParamItem `refreshable:"true"`
 	CompactionTaskQueueCapacity            ParamItem `refreshable:"false"`
+	CompactionMaxAttempts                  ParamItem `refreshable:"true"`
 	CompactionPreAllocateIDExpansionFactor ParamItem `refreshable:"false"`
 
 	CompactionRPCTimeout                       ParamItem `refreshable:"true"`
@@ -5886,6 +5887,21 @@ mix is prioritized by level: mix compactions first, then L0 compactions, then cl
 		Export:       true,
 	}
 	p.CompactionTaskQueueCapacity.Init(base.mgr)
+
+	p.CompactionMaxAttempts = ParamItem{
+		Key:          "dataCoord.compaction.maxAttempts",
+		Version:      "2.6.0",
+		DefaultValue: "10",
+		Doc: `How many times a compaction may be rebuilt before it is left to the periodic trigger.
+Every compaction that ends without succeeding -- a worker refusal or reported failure, a
+DataCoord-side error, or an outcome that could not be established -- is retried by rebuilding
+the work under a fresh plan ID, so that an execution which may still be running cannot collide
+with the retry. This caps that rebuilding for work which fails for a reason a fresh plan ID
+cannot fix, such as bad input data. Values below 1 are treated as 1: the original attempt
+always runs.`,
+		Export: true,
+	}
+	p.CompactionMaxAttempts.Init(base.mgr)
 
 	p.CompactionPreAllocateIDExpansionFactor = ParamItem{
 		Key:          "dataCoord.compaction.preAllocateIDExpansionFactor",
@@ -7189,14 +7205,18 @@ if param targetScalarIndexVersion is not set, the default value is -1, which mea
 	p.AnalyzeTaskSlotUsage.Init(base.mgr)
 
 	p.EnableSortCompaction = ParamItem{
-		Key:          "dataCoord.sortCompaction.enable",
-		Version:      "2.5.0",
-		Doc:          "enable sort compaction",
+		Key:     "dataCoord.sortCompaction.enable",
+		Version: "2.5.0",
+		Doc: `Whether flushed and imported segments are sorted by primary key before being indexed and served.
+Sorted segments locate a primary key with binary search instead of a full scan.
+The switch gates only the creation of new sorting work: segments already published as awaiting a sort
+(and import jobs already planned with one) are still sorted after this is turned off, because sorting
+is their only path to being served. Segments flushed while it is off are served unsorted and are
+picked up for sorting again after it is re-enabled.`,
 		FallbackKeys: []string{"dataCoord.statsTask.enable"},
 		DefaultValue: "true",
 		PanicIfEmpty: false,
-		Export:       false,
-		Forbidden:    true,
+		Export:       true,
 	}
 	p.EnableSortCompaction.Init(base.mgr)
 
@@ -7244,10 +7264,17 @@ if param targetScalarIndexVersion is not set, the default value is -1, which mea
 	p.JSONStatsTriggerInterval.Init(base.mgr)
 
 	p.RequestTimeoutSeconds = ParamItem{
-		Key:          "dataCoord.requestTimeoutSeconds",
-		Version:      "2.5.5",
-		Doc:          "request timeout interval",
-		DefaultValue: "600",
+		Key:     "dataCoord.requestTimeoutSeconds",
+		Version: "2.5.5",
+		Doc: `Timeout for DataCoord's requests to a worker node.
+
+These are control-plane calls -- create/query/drop a task, query free slots --
+which a healthy node answers in microseconds: creating a task hands it to a
+background queue rather than running it. The timeout therefore only ever
+applies to a node that is already unwell, and there the useful behavior is to
+give up quickly and re-dispatch the task elsewhere. The previous 600s let one
+unresponsive node stall a whole scheduling round instead.`,
+		DefaultValue: "30",
 		PanicIfEmpty: false,
 		Export:       false,
 	}

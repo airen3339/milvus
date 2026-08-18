@@ -898,6 +898,14 @@ dataCoord:
     scalarIndexTaskSlotUsage: 16 # slot usage of scalar index task per 512mb
     statsTaskSlotUsage: 8 # slot usage of stats task per 512mb
     analyzeTaskSlotUsage: 65535 # slot usage of analyze task
+  sortCompaction:
+    # Whether flushed and imported segments are sorted by primary key before being indexed and served.
+    # Sorted segments locate a primary key with binary search instead of a full scan.
+    # The switch gates only the creation of new sorting work: segments already published as awaiting a sort
+    # (and import jobs already planned with one) are still sorted after this is turned off, because sorting
+    # is their only path to being served. Segments flushed while it is off are served unsorted and are
+    # picked up for sorting again after it is re-enabled.
+    enable: true
   jsonShreddingTriggerCount: 10 # jsonkey stats task count per trigger
   jsonShreddingTriggerInterval: 10 # jsonkey task interval per trigger
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred

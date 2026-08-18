@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -108,13 +109,14 @@ func (s *stubAllocator) AllocN(n int64) (typeutil.UniqueID, typeutil.UniqueID, e
 type stubCluster struct {
 	session.Cluster
 	refreshReq    *datapb.RefreshExternalCollectionTaskRequest
+	createErr     error
 	droppedNodeID int64
 	droppedTaskID int64
 }
 
 func (s *stubCluster) CreateRefreshExternalCollectionTask(nodeID int64, req *datapb.RefreshExternalCollectionTaskRequest) error {
 	s.refreshReq = req
-	return nil
+	return s.createErr
 }
 
 func (s *stubCluster) QueryRefreshExternalCollectionTask(nodeID int64, taskID int64) (*datapb.RefreshExternalCollectionTaskResponse, error) {
@@ -650,8 +652,10 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 
 		cluster := &stubCluster{}
 
-		// Mock CreateRefreshExternalCollectionTask to return error
-		mockCreate := mockey.Mock((*stubCluster).CreateRefreshExternalCollectionTask).Return(errors.New("create task failed")).Build()
+		// A worker-sent rejection is a decided outcome and fails the task. A
+		// transport error is not: see create_outcome_unknown_assumes_accepted.
+		mockCreate := mockey.Mock((*stubCluster).CreateRefreshExternalCollectionTask).
+			Return(merr.WrapErrServiceInternalMsg("create task failed")).Build()
 		defer mockCreate.UnPatch()
 
 		task.CreateTaskOnWorker(1, cluster)
@@ -690,6 +694,46 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		assert.Equal(t, indexpb.JobState_JobStateFailed, metaTask.GetState())
 		assert.Contains(t, metaTask.GetFailReason(), "unsupported ownership plan version 0")
 		assert.Nil(t, cluster.refreshReq)
+	})
+
+	t.Run("worker_pool_saturated_stays_retryable", func(t *testing.T) {
+		// The worker refuses with TooManyRequests when its refresh pool has no
+		// free slot. Nothing was accepted, so the task must stay Init for the
+		// scheduler to back off and re-dispatch -- persisting Failed would kill
+		// a refresh that merely arrived while the node was busy.
+		task, refreshMeta, cluster := newOwnershipTask(t, externalRefreshOwnershipPlanVersion, []int64{1})
+		cluster.createErr = merr.WrapErrTooManyRequests(8, "external collection worker pool saturated")
+
+		task.CreateTaskOnWorker(1, cluster)
+
+		metaTask := refreshMeta.GetTask(1001)
+		assert.Equal(t, indexpb.JobState_JobStateInit, metaTask.GetState())
+		assert.Empty(t, metaTask.GetFailReason())
+	})
+
+	t.Run("create_outcome_unknown_assumes_accepted", func(t *testing.T) {
+		// The response was lost; the worker may already be scanning. Failing the
+		// task would kill the whole job over one blip, and re-dispatching would
+		// run two scans writing the same pre-allocated segment IDs.
+		task, refreshMeta, cluster := newOwnershipTask(t, externalRefreshOwnershipPlanVersion, []int64{1})
+		cluster.createErr = context.DeadlineExceeded
+
+		task.CreateTaskOnWorker(1, cluster)
+
+		metaTask := refreshMeta.GetTask(1001)
+		assert.Equal(t, indexpb.JobState_JobStateInProgress, metaTask.GetState())
+		assert.Empty(t, metaTask.GetFailReason())
+	})
+
+	t.Run("other_create_errors_still_fail", func(t *testing.T) {
+		task, refreshMeta, cluster := newOwnershipTask(t, externalRefreshOwnershipPlanVersion, []int64{1})
+		cluster.createErr = merr.WrapErrServiceInternalMsg("worker exploded")
+
+		task.CreateTaskOnWorker(1, cluster)
+
+		metaTask := refreshMeta.GetTask(1001)
+		assert.Equal(t, indexpb.JobState_JobStateFailed, metaTask.GetState())
+		assert.Contains(t, metaTask.GetFailReason(), "worker exploded")
 	})
 
 	for _, test := range []struct {
@@ -858,8 +902,10 @@ func TestRefreshExternalCollectionTask_QueryTaskOnWorker(t *testing.T) {
 
 		cluster := &stubCluster{}
 
-		// Mock QueryRefreshExternalCollectionTask to return error
-		mockQuery := mockey.Mock((*stubCluster).QueryRefreshExternalCollectionTask).Return(nil, errors.New("query failed")).Build()
+		// A decided error -- the node manager no longer knows this node -- ends
+		// the task. A transport error would not: see query_outcome_unknown.
+		mockQuery := mockey.Mock((*stubCluster).QueryRefreshExternalCollectionTask).
+			Return(nil, merr.WrapErrNodeNotFound(1, "query failed")).Build()
 		defer mockQuery.UnPatch()
 
 		task.QueryTaskOnWorker(cluster)
@@ -868,6 +914,43 @@ func TestRefreshExternalCollectionTask_QueryTaskOnWorker(t *testing.T) {
 		metaTask := refreshMeta.GetTask(1001)
 		assert.Equal(t, indexpb.JobState_JobStateFailed, metaTask.GetState())
 		assert.Contains(t, metaTask.GetFailReason(), "query task failed")
+	})
+
+	t.Run("query_outcome_unknown_keeps_assignment", func(t *testing.T) {
+		// A refresh is a long external scan. One lost response must not fail the
+		// task -- and with it the whole job -- while the worker is still running.
+		catalog := &stubCatalog{}
+		refreshMeta, err := newExternalCollectionRefreshMeta(context.Background(), catalog)
+		assert.NoError(t, err)
+
+		assert.NoError(t, refreshMeta.AddJob(&datapb.ExternalCollectionRefreshJob{
+			JobId:          1,
+			CollectionId:   100,
+			State:          indexpb.JobState_JobStateInProgress,
+			ExternalSource: "s3://bucket/path",
+			ExternalSpec:   "iceberg",
+		}))
+		protoTask := &datapb.ExternalCollectionRefreshTask{
+			TaskId:         1001,
+			JobId:          1,
+			CollectionId:   100,
+			NodeId:         1,
+			State:          indexpb.JobState_JobStateInProgress,
+			ExternalSource: "s3://bucket/path",
+			ExternalSpec:   "iceberg",
+		}
+		assert.NoError(t, refreshMeta.AddTask(protoTask))
+
+		task := newRefreshExternalCollectionTask(protoTask, refreshMeta, nil, &stubAllocator{nextID: 99999})
+		mockQuery := mockey.Mock((*stubCluster).QueryRefreshExternalCollectionTask).
+			Return(nil, context.DeadlineExceeded).Build()
+		defer mockQuery.UnPatch()
+
+		task.QueryTaskOnWorker(&stubCluster{})
+
+		metaTask := refreshMeta.GetTask(1001)
+		assert.Equal(t, indexpb.JobState_JobStateInProgress, metaTask.GetState())
+		assert.Empty(t, metaTask.GetFailReason())
 	})
 
 	t.Run("task_in_progress", func(t *testing.T) {

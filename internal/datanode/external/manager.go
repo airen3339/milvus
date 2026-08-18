@@ -107,10 +107,17 @@ func cloneSegments(src []*datapb.SegmentInfo) []*datapb.SegmentInfo {
 // ExternalCollectionManager supervises the lifecycle of external collection tasks
 // within a single datanode.
 type ExternalCollectionManager struct {
-	ctx       context.Context
-	mu        sync.RWMutex
-	tasks     map[TaskKey]*TaskInfo
-	pool      *conc.Pool[any]
+	ctx   context.Context
+	mu    sync.RWMutex
+	tasks map[TaskKey]*TaskInfo
+	pool  *conc.Pool[any]
+	// slots mirrors the pool's capacity so SubmitTask can refuse work without
+	// blocking. pool.Submit parks the caller when every worker is busy, and the
+	// caller here is a DataCoord RPC handler: parking it past the RPC deadline
+	// makes DataCoord give up on a task this node will still run later. A full
+	// pool is normal operation (refreshes are long external scans), so the
+	// right answer is a retryable rejection, not a wait.
+	slots     chan struct{}
 	closeOnce sync.Once
 }
 
@@ -120,6 +127,7 @@ func NewExternalCollectionManager(ctx context.Context, poolSize int) *ExternalCo
 		ctx:   ctx,
 		tasks: make(map[TaskKey]*TaskInfo),
 		pool:  conc.NewPool[any](poolSize),
+		slots: make(chan struct{}, poolSize),
 	}
 }
 
@@ -243,8 +251,24 @@ func (m *ExternalCollectionManager) SubmitTask(
 		return nil
 	}
 
+	// Refuse rather than block when every worker is busy: the DataCoord side
+	// treats the error as retryable and re-dispatches with backoff.
+	select {
+	case m.slots <- struct{}{}:
+	default:
+		m.Delete(clusterID, taskID)
+		cancel()
+		mlog.Warn(m.ctx, "external collection worker pool saturated, refusing task",
+			mlog.FieldTaskID(taskID),
+			mlog.FieldCollectionID(req.GetCollectionID()),
+			mlog.Int("poolSize", cap(m.slots)))
+		return merr.WrapErrTooManyRequests(int32(cap(m.slots)),
+			"external collection worker pool saturated, retry later")
+	}
+
 	// Submit to pool
 	m.pool.Submit(func() (_ any, retErr error) {
+		defer func() { <-m.slots }()
 		defer cancel()
 		// Defense-in-depth: isolate panics in a single task so a buggy
 		// external source cannot crash the whole datanode process (e.g.

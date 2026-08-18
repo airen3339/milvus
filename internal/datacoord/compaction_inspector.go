@@ -24,16 +24,18 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 	"golang.org/x/time/rate"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -41,6 +43,15 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// maxConcurrentCleanups bounds the cleanup fan-out. Cleanup is metadata work
+// that may first wait out a worker callback, so it needs a ceiling, but it is
+// also on the path that frees input segments, so the ceiling is not tight.
+const maxConcurrentCleanups = 16
+
+// maxCompactionTaskExecutionDuration is how long each type is expected to take.
+// It drives the "this task is running slow" warning only -- an unreachable
+// worker abandons the attempt at the first unanswered query -- so the values
+// are per-type: what counts as slow depends on the work.
 var maxCompactionTaskExecutionDuration = map[datapb.CompactionType]time.Duration{
 	datapb.CompactionType_MixCompaction:               30 * time.Minute,
 	datapb.CompactionType_Level0DeleteCompaction:      30 * time.Minute,
@@ -50,6 +61,9 @@ var maxCompactionTaskExecutionDuration = map[datapb.CompactionType]time.Duration
 }
 
 type CompactionInspector interface {
+	// start launches every background loop unconditionally. The inspector never
+	// consults dataCoord.enableCompaction -- that switch gates the producers of
+	// new work, not execution; see start() on compactionInspector.
 	start()
 	stop()
 	// enqueueCompaction start to enqueue compaction task and return immediately
@@ -75,6 +89,16 @@ type compactionInfo struct {
 }
 
 type compactionInspector struct {
+	// ctx is the process-lifetime context handed to CreateServer. Stop() never
+	// cancels it -- it cancels serverLoopCtx, a child -- so during a graceful
+	// stop the in-flight debt writes (the replacement record, the cleaned
+	// state) still complete under it; only the process being torn down aborts
+	// them, and recovery redoes what was lost. Every outgoing call is
+	// additionally bounded below this layer: etcdKV wraps each op in its
+	// request timeout, worker RPCs in dataCoord.requestTimeoutSeconds, and the
+	// allocator in its own bound.
+	ctx context.Context
+
 	queueTasks *CompactionQueue
 
 	executingGuard lock.RWMutex
@@ -82,13 +106,18 @@ type compactionInspector struct {
 
 	cleaningGuard lock.RWMutex
 	cleaningTasks map[int64]CompactionTask // planID -> task
+	// cleaningInFlight, also under cleaningGuard, holds the planIDs whose
+	// cleanup goroutine has not finished. Membership is the cleanup slot: it
+	// keeps a slow cleanup from being re-dispatched every schedule round, and
+	// its size bounds the fan-out at maxConcurrentCleanups.
+	cleaningInFlight map[int64]struct{}
 
-	meta             CompactionMeta
-	allocator        allocator.Allocator
-	analyzeScheduler task.GlobalScheduler
-	handler          Handler
-	scheduler        task.GlobalScheduler
-	ievm             IndexEngineVersionManager
+	meta      CompactionMeta
+	allocator allocator.Allocator
+	handler   Handler
+	cluster   session.Cluster
+	scheduler task.GlobalScheduler
+	ievm      IndexEngineVersionManager
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -97,16 +126,25 @@ type compactionInspector struct {
 
 func (c *compactionInspector) getCompactionInfo(ctx context.Context, triggerID int64) *compactionInfo {
 	tasks := c.meta.GetCompactionTasksByTriggerID(ctx, triggerID)
-	return summaryCompactionState(triggerID, tasks)
+	return summaryCompactionState(ctx, triggerID, tasks)
 }
 
-func summaryCompactionState(triggerID int64, tasks []*datapb.CompactionTask) *compactionInfo {
+func summaryCompactionState(ctx context.Context, triggerID int64, tasks []*datapb.CompactionTask) *compactionInfo {
 	ret := &compactionInfo{}
-	var executingCnt, pipeliningCnt, completedCnt, failedCnt, timeoutCnt, analyzingCnt, indexingCnt, cleanedCnt, metaSavedCnt, stats int
+	var executingCnt, pipeliningCnt, completedCnt, failedCnt, timeoutCnt, analyzingCnt, indexingCnt, cleanedCnt, metaSavedCnt, stats, awaitingReplanCnt int
 	mergeInfos := make(map[int64]*milvuspb.CompactionMergeInfo)
 
 	for _, task := range tasks {
 		if task == nil {
+			continue
+		}
+		// A task still owed a rebuild stands for work that is owed, not work
+		// that is over: this trigger keeps its ID across the rebuild, so
+		// reporting the failure now would tell the caller the compaction had
+		// settled while cleanup is about to retry it.
+		if compactionTaskOwedRebuild(task) {
+			awaitingReplanCnt++
+			mergeInfos[task.GetPlanID()] = getCompactionMergeInfo(task)
 			continue
 		}
 		switch task.GetState() {
@@ -135,7 +173,7 @@ func summaryCompactionState(triggerID int64, tasks []*datapb.CompactionTask) *co
 		mergeInfos[task.GetPlanID()] = getCompactionMergeInfo(task)
 	}
 
-	ret.executingCnt = executingCnt + pipeliningCnt + analyzingCnt + indexingCnt + metaSavedCnt + stats
+	ret.executingCnt = executingCnt + pipeliningCnt + analyzingCnt + indexingCnt + metaSavedCnt + stats + awaitingReplanCnt
 	ret.completedCnt = completedCnt
 	ret.timeoutCnt = timeoutCnt
 	ret.failedCnt = failedCnt
@@ -147,31 +185,32 @@ func summaryCompactionState(triggerID int64, tasks []*datapb.CompactionTask) *co
 		ret.state = commonpb.CompactionState_Completed
 	}
 
-	mlog.Info(context.TODO(), "compaction states",
+	mlog.Info(ctx, "compaction states",
 		mlog.Int64("triggerID", triggerID),
 		mlog.String("state", ret.state.String()),
 		mlog.Int("executingCnt", executingCnt),
 		mlog.Int("pipeliningCnt", pipeliningCnt),
 		mlog.Int("completedCnt", completedCnt),
 		mlog.Int("failedCnt", failedCnt),
-		mlog.Int("timeoutCnt", timeoutCnt),
 		mlog.Int("analyzingCnt", analyzingCnt),
 		mlog.Int("indexingCnt", indexingCnt),
+		mlog.Int("timeoutCnt", timeoutCnt),
 		mlog.Int("cleanedCnt", cleanedCnt),
-		mlog.Int("metaSavedCnt", metaSavedCnt))
+		mlog.Int("metaSavedCnt", metaSavedCnt),
+		mlog.Int("awaitingReplanCnt", awaitingReplanCnt))
 	return ret
 }
 
 func (c *compactionInspector) getCompactionTasksNumBySignalID(triggerID int64) int {
 	cnt := 0
 	c.queueTasks.ForEach(func(ct CompactionTask) {
-		if ct.GetTaskProto().GetTriggerID() == triggerID {
+		if ct.GetTask().GetTriggerID() == triggerID {
 			cnt += 1
 		}
 	})
 	c.executingGuard.RLock()
 	for _, t := range c.executingTasks {
-		if t.GetTaskProto().GetTriggerID() == triggerID {
+		if t.GetTask().GetTriggerID() == triggerID {
 			cnt += 1
 		}
 	}
@@ -179,20 +218,22 @@ func (c *compactionInspector) getCompactionTasksNumBySignalID(triggerID int64) i
 	return cnt
 }
 
-func newCompactionInspector(meta CompactionMeta,
-	allocator allocator.Allocator, handler Handler, scheduler task.GlobalScheduler, analyzeScheduler task.GlobalScheduler, ievm IndexEngineVersionManager,
+func newCompactionInspector(ctx context.Context, meta CompactionMeta,
+	allocator allocator.Allocator, handler Handler, cluster session.Cluster, scheduler task.GlobalScheduler, ievm IndexEngineVersionManager,
 ) *compactionInspector {
 	capacity := paramtable.Get().DataCoordCfg.CompactionTaskQueueCapacity.GetAsInt()
 	return &compactionInspector{
+		ctx:              ctx,
 		queueTasks:       NewCompactionQueue(capacity, getPrioritizer()),
 		meta:             meta,
 		allocator:        allocator,
 		stopCh:           make(chan struct{}),
 		executingTasks:   make(map[int64]CompactionTask),
 		cleaningTasks:    make(map[int64]CompactionTask),
+		cleaningInFlight: make(map[int64]struct{}),
 		handler:          handler,
+		cluster:          cluster,
 		scheduler:        scheduler,
-		analyzeScheduler: analyzeScheduler,
 		ievm:             ievm,
 	}
 }
@@ -200,7 +241,7 @@ func newCompactionInspector(meta CompactionMeta,
 func (c *compactionInspector) checkSchedule() {
 	err := c.checkCompaction()
 	if err != nil {
-		mlog.Info(context.TODO(), "fail to update compaction", mlog.Err(err))
+		mlog.Info(c.ctx, "fail to update compaction", mlog.Err(err))
 	}
 	c.cleanFailedTasks()
 	c.schedule()
@@ -225,20 +266,34 @@ func (c *compactionInspector) schedule() []CompactionTask {
 	mixLabelExcludes := typeutil.NewSet[string]()
 	clusterLabelExcludes := typeutil.NewSet[string]()
 
-	c.executingGuard.RLock()
-	for _, t := range c.executingTasks {
-		switch t.GetTaskProto().GetType() {
+	exclude := func(t CompactionTask) {
+		switch t.GetTask().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction:
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			l0ChannelExcludes.Insert(t.GetTask().GetChannel())
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
-			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			mixChannelExcludes.Insert(t.GetTask().GetChannel())
 			mixLabelExcludes.Insert(t.GetLabel())
 		case datapb.CompactionType_ClusteringCompaction:
-			clusterChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			clusterChannelExcludes.Insert(t.GetTask().GetChannel())
 			clusterLabelExcludes.Insert(t.GetLabel())
 		}
 	}
+
+	c.executingGuard.RLock()
+	for _, t := range c.executingTasks {
+		exclude(t)
+	}
 	c.executingGuard.RUnlock()
+
+	// A task awaiting cleanup has left executingTasks but still owns its input
+	// segments until cleanup releases them, and a worker callback for it may
+	// still be submitting results. Keep excluding its channel and label, or a
+	// same-label task could start while the old one is still finishing.
+	c.cleaningGuard.RLock()
+	for _, t := range c.cleaningTasks {
+		exclude(t)
+	}
+	c.cleaningGuard.RUnlock()
 
 	excluded := make([]CompactionTask, 0)
 	defer func() {
@@ -257,120 +312,443 @@ func (c *compactionInspector) schedule() []CompactionTask {
 			break // 1. no more task to schedule
 		}
 
-		switch t.GetTaskProto().GetType() {
+		switch t.GetTask().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction:
-			if mixChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
-				clusterChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
+			if mixChannelExcludes.Contain(t.GetTask().GetChannel()) ||
+				clusterChannelExcludes.Contain(t.GetTask().GetChannel()) {
 				excluded = append(excluded, t)
 				continue
 			}
-			l0ChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			l0ChannelExcludes.Insert(t.GetTask().GetChannel())
 			selected = append(selected, t)
 		case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction, datapb.CompactionType_BumpSchemaVersionCompaction:
 			// BumpSchemaVersionCompaction shares the same exclusion rules as Mix/Sort:
 			// - Channel-level mutual exclusion with L0 (L0 may write delta logs to any segment on the channel)
 			// - Label-level exclusion registered for Clustering awareness
-			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) {
+			if l0ChannelExcludes.Contain(t.GetTask().GetChannel()) {
 				excluded = append(excluded, t)
 				continue
 			}
-			mixChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			mixChannelExcludes.Insert(t.GetTask().GetChannel())
 			mixLabelExcludes.Insert(t.GetLabel())
 			selected = append(selected, t)
 		case datapb.CompactionType_ClusteringCompaction:
-			if l0ChannelExcludes.Contain(t.GetTaskProto().GetChannel()) ||
+			if l0ChannelExcludes.Contain(t.GetTask().GetChannel()) ||
 				mixLabelExcludes.Contain(t.GetLabel()) ||
 				clusterLabelExcludes.Contain(t.GetLabel()) {
 				excluded = append(excluded, t)
 				continue
 			}
-			clusterChannelExcludes.Insert(t.GetTaskProto().GetChannel())
+			clusterChannelExcludes.Insert(t.GetTask().GetChannel())
 			clusterLabelExcludes.Insert(t.GetLabel())
 			selected = append(selected, t)
 		}
 
+		// Read the node this task is counted under before Enqueue: dispatch is
+		// asynchronous, so the scheduler can assign one the moment the task is
+		// handed over, and the increment below has to name the same bucket the
+		// pending decrement and the eventual executing decrement do.
+		metricNode := t.GetTask().GetNodeID()
 		c.executingGuard.Lock()
-		c.executingTasks[t.GetTaskProto().GetPlanID()] = t
+		c.executingTasks[t.GetTask().GetPlanID()] = t
 		c.scheduler.Enqueue(t)
-		mlog.Info(context.TODO(), "compaction task enqueued",
-			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-			mlog.String("type", t.GetTaskProto().GetType().String()),
-			mlog.String("channel", t.GetTaskProto().GetChannel()),
+		mlog.Info(c.ctx, "compaction task enqueued",
+			mlog.Int64("planID", t.GetTask().GetPlanID()),
+			mlog.String("type", t.GetTask().GetType().String()),
+			mlog.String("channel", t.GetTask().GetChannel()),
 			mlog.String("label", t.GetLabel()),
-			mlog.Int64s("inputSegments", t.GetTaskProto().GetInputSegments()),
+			mlog.Int64s("inputSegments", t.GetTask().GetInputSegments()),
 		)
 		c.executingGuard.Unlock()
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Dec()
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Executing).Inc()
+		metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(metricNode), t.GetTask().GetType().String(), metrics.Pending).Dec()
+		metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(metricNode), t.GetTask().GetType().String(), metrics.Executing).Inc()
 	}
 	return selected
 }
 
+// start launches both background loops unconditionally: the inspector is a
+// pure executor and never consults dataCoord.enableCompaction. That switch
+// lives at every producer of brand-new work -- the triggers are not started
+// and ManualCompaction is rejected while it is off -- so whatever reaches
+// queueTasks is either inherited debt (recovered tasks, replans of them) or
+// work correctness requires regardless of the switch (an import's sort
+// compaction, without which the imported segments never leave IsInvisible).
+// Freezing any of those would hold their input segments' compacting locks
+// until restart: canTriggerSortCompaction requires !isCompacting, so an input
+// whose task never finishes can never be re-sorted, and a sort input that is
+// never re-sorted never leaves the growing query path.
 func (c *compactionInspector) start() {
 	c.stopWg.Add(2)
 	go c.loopSchedule()
 	go c.loopClean()
 }
 
-func (c *compactionInspector) loadMeta() {
+// loadMeta rebuilds in-memory state from the persisted compaction tasks. It
+// runs on the DataCoord startup path and fails it on any metastore write it
+// cannot complete: the only writes here erase records this recovery has judged
+// unusable, and continuing past a failed erase would leave DataCoord running
+// as though it had cleaned up state that is in fact still persisted. A
+// metastore that cannot take these writes cannot serve compaction anyway, so
+// failing to start is the honest outcome -- the next attempt re-runs recovery
+// from the same records.
+func (c *compactionInspector) loadMeta() error {
 	// TODO: make it compatible to all types of compaction with persist meta
-	triggers := c.meta.GetCompactionTasks(context.TODO())
+	triggers := c.meta.GetCompactionTasks(c.ctx)
+
+	// Inputs still owed a cleanup. A live task and a task awaiting cleanup can
+	// never share inputs while DataCoord is up -- admission makes inputs
+	// exclusive, and a terminated task keeps holding them until cleanup hands
+	// them back. One case produces such a pair: a crash after buildReplacement
+	// wrote the replacement but before the attempt it replaces was cleaned.
+	// Admitting the replacement then would let the old attempt's cleanup
+	// release inputs the new one is already compacting, so a third task could
+	// be planned on top of it.
+	owedCleanup := typeutil.NewUniqueSet()
+	for _, tasks := range triggers {
+		for _, task := range tasks {
+			if compactionTaskNeedsCleanup(task.GetState()) {
+				owedCleanup.Insert(task.GetInputSegments()...)
+			}
+		}
+	}
+
 	for _, tasks := range triggers {
 		for _, task := range tasks {
 			if isCompactionTaskCleaned(task) {
-				mlog.Info(context.TODO(), "compactionInspector loadMeta abandon compactionTask",
+				mlog.Info(c.ctx, "compactionInspector loadMeta abandon compactionTask",
 					mlog.Int64("planID", task.GetPlanID()),
 					mlog.String("type", task.GetType().String()),
 					mlog.String("state", task.GetState().String()))
 				continue
 			} else {
-				t, err := c.createCompactTask(task)
+				t, err := c.buildCompactTask(task)
 				if err != nil {
-					mlog.Info(context.TODO(), "compactionInspector loadMeta create compactionTask failed, try to clean it",
+					mlog.Info(c.ctx, "compactionInspector loadMeta build compactionTask failed, try to clean it",
 						mlog.Int64("planID", task.GetPlanID()),
 						mlog.String("type", task.GetType().String()),
 						mlog.String("state", task.GetState().String()),
 						mlog.Err(err),
 					)
-					// ignore the drop error
-					c.meta.DropCompactionTask(context.TODO(), task)
+					// Erase the unusable record. Nothing holds these inputs --
+					// admission never ran.
+					if dropErr := c.meta.DropCompactionTask(c.ctx, task); dropErr != nil {
+						return merr.Wrapf(dropErr, "failed to erase unbuildable compaction task %d", task.GetPlanID())
+					}
+					continue
+				}
+				// Terminal tasks are queued for cleanup before admission is even
+				// considered. Admission rejects a task whose inputs a snapshot
+				// protects -- which is exactly the state that terminated a sort
+				// task in the first place -- and dropping the task there would
+				// leave its inputs locked, so nothing would ever re-sort them.
+				if compactionTaskNeedsCleanup(task.GetState()) {
+					// Hand the task to the same asynchronous cleanup the runtime
+					// path uses, rather than cleaning it here: loadMeta runs
+					// before DataCoord reports ready, and the backlog is
+					// unbounded -- terminal tasks are only ever GC'd after they
+					// reach cleaned, so a cluster that ran with compaction
+					// disabled accumulates them indefinitely. Blocking readiness
+					// on that backlog would hold the whole coordinator behind
+					// metastore writes that the retry loop can just as well make
+					// afterwards. Cleanup also gets the channel and label
+					// exclusion it would not have had here.
+					c.cleaningGuard.Lock()
+					c.cleaningTasks[task.GetPlanID()] = t
+					c.cleaningGuard.Unlock()
+					mlog.Info(c.ctx, "compactionInspector loadMeta queued recovered terminal task for cleanup",
+						mlog.Int64("planID", task.GetPlanID()),
+						mlog.String("type", task.GetType().String()),
+						mlog.String("state", task.GetState().String()))
+					continue
+				}
+				// The replacement half of the pair described above: erase it
+				// and let the cleanup of the attempt it replaces write a fresh
+				// one, which is what that cleanup does anyway.
+				if lo.SomeBy(task.GetInputSegments(), func(segmentID int64) bool { return owedCleanup.Contain(segmentID) }) {
+					mlog.Info(c.ctx, "compactionInspector loadMeta erasing a replan whose predecessor is not cleaned yet",
+						mlog.Int64("planID", task.GetPlanID()),
+						mlog.String("type", task.GetType().String()),
+						mlog.String("state", task.GetState().String()))
+					if dropErr := c.meta.DropCompactionTask(c.ctx, task); dropErr != nil {
+						return merr.Wrapf(dropErr, "failed to erase premature compaction replan %d", task.GetPlanID())
+					}
+					continue
+				}
+				if err := c.admitCompactTask(task); err != nil {
+					mlog.Info(c.ctx, "compactionInspector loadMeta cannot admit compactionTask, try to clean it",
+						mlog.Int64("planID", task.GetPlanID()),
+						mlog.String("type", task.GetType().String()),
+						mlog.String("state", task.GetState().String()),
+						mlog.Err(err),
+					)
+					// Admission rejected this task, so it holds no inputs to
+					// release. The worker may still hold the plan itself, and
+					// erasing the record means nothing here will ever tell it
+					// otherwise -- that entry is reclaimed by the DataNode
+					// executor's TTL sweep, since the worker-side drop is
+					// best-effort by design and never retried or special-cased.
+					if dropErr := c.meta.DropCompactionTask(c.ctx, task); dropErr != nil {
+						return merr.Wrapf(dropErr, "failed to erase inadmissible compaction task %d", task.GetPlanID())
+					}
 					continue
 				}
 				if t.NeedReAssignNodeID() {
 					if err = c.submitTask(t); err != nil {
-						mlog.Info(context.TODO(), "compactionInspector loadMeta submit task failed, try to clean it",
+						mlog.Info(c.ctx, "compactionInspector loadMeta submit task failed, try to clean it",
 							mlog.Int64("planID", task.GetPlanID()),
 							mlog.String("type", task.GetType().String()),
 							mlog.String("state", task.GetState().String()),
 							mlog.Err(err),
 						)
-						// ignore the drop error
-						c.meta.DropCompactionTask(context.Background(), task)
+						// admitCompactTask above already marked these inputs
+						// compacting. The record is about to go, so nothing will
+						// ever reach cleanup to release them -- do it here, as
+						// enqueueCompaction does on the same failure. Skipping it
+						// freezes the inputs for the rest of this process's life:
+						// canTriggerSortCompaction requires !isCompacting.
+						c.meta.SetSegmentsCompacting(context.Background(), t.GetTask().GetInputSegments(), false)
+						if dropErr := c.meta.DropCompactionTask(context.Background(), task); dropErr != nil {
+							return merr.Wrapf(dropErr, "failed to erase unqueueable compaction task %d", task.GetPlanID())
+						}
 						continue
 					}
-					mlog.Info(context.TODO(), "compactionInspector loadMeta submitTask",
-						mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-						mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-						mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()),
+					mlog.Info(c.ctx, "compactionInspector loadMeta submitTask",
+						mlog.Int64("planID", t.GetTask().GetPlanID()),
+						mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+						mlog.FieldCollectionID(t.GetTask().GetCollectionID()),
 						mlog.String("type", task.GetType().String()),
-						mlog.String("state", t.GetTaskProto().GetState().String()))
+						mlog.String("state", t.GetTask().GetState().String()))
 				} else {
 					c.restoreTask(t)
-					mlog.Info(context.TODO(), "compactionInspector loadMeta restoreTask",
-						mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-						mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-						mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()),
+					mlog.Info(c.ctx, "compactionInspector loadMeta restoreTask",
+						mlog.Int64("planID", t.GetTask().GetPlanID()),
+						mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+						mlog.FieldCollectionID(t.GetTask().GetCollectionID()),
 						mlog.String("type", task.GetType().String()),
-						mlog.String("state", t.GetTaskProto().GetState().String()))
+						mlog.String("state", t.GetTask().GetState().String()))
 				}
 			}
 		}
 	}
+	return nil
+}
+
+// releaseWorkerResources hands back everything a dead attempt still holds on
+// workers: the DataNode executor entry for its plan, and -- for a clustering
+// attempt that failed while analyzing -- the analyze job that would otherwise
+// keep a worker slot with nothing left to claim its result, while the replan is
+// already starting a second analysis.
+//
+// Strictly best-effort, and deliberately so: each release is attempted exactly
+// once, from this one call site (cleanup, after the task is settled), and a
+// failure is logged and forgotten. There is no retry, no pending-release
+// bookkeeping, and no special case for the paths that skip it entirely -- a
+// record dropped at recovery because it could not be admitted, or a drop that
+// outran its own create RPC and found nothing to remove. Every one of those is
+// bounded by the DataNode executor's TTL sweep (see terminalTaskTTL), which
+// reclaims an uncollected terminal entry without depending on anything outside
+// that process. This path only makes the common case reclaim sooner.
+//
+// It runs on its own goroutine, tracked by stopWg. Both releases are RPCs
+// bounded only by dataCoord.requestTimeoutSeconds, and the analyze abort waits
+// on that job's scheduler lock as well; running either inline would pin the
+// caller's cleanup slot -- and with it the channel and label exclusion -- for
+// that whole duration under any unresponsive worker. Concurrency is unbounded
+// on purpose: each goroutine holds at most one RPC at a time, gRPC multiplexes
+// them per node, and the count is capped by how many tasks reach cleanup.
+func (c *compactionInspector) releaseWorkerResources(task *datapb.CompactionTask) {
+	analyzeTaskID := task.GetAnalyzeTaskID()
+	dropPlan := c.cluster != nil && task.GetNodeID() > 0
+	abortAnalyze := c.scheduler != nil && analyzeTaskID > 0
+	if !dropPlan && !abortAnalyze {
+		return
+	}
+	c.stopWg.Add(1)
+	go func() {
+		defer c.stopWg.Done()
+		if dropPlan {
+			if err := c.cluster.DropCompaction(task.GetNodeID(), task.GetPlanID()); err != nil {
+				mlog.Warn(c.ctx, "failed to drop compaction plan on worker",
+					mlog.Int64("planID", task.GetPlanID()),
+					mlog.FieldNodeID(task.GetNodeID()),
+					mlog.Err(err))
+			}
+		}
+		if abortAnalyze {
+			// Idempotent: aborting an unknown or already-finished analyze task
+			// is a no-op, which is the common case -- a clustering compaction
+			// cannot complete before its analysis does.
+			c.scheduler.AbortAndRemoveTask(analyzeTaskID)
+		}
+	}()
+}
+
+// buildReplacement rebuilds an abandoned attempt's work as a NEW task: same
+// triggerID, same input segments, fresh planID and fresh pre-allocated output
+// segment range.
+//
+// Why a new planID rather than re-dispatching the old one. When an attempt ends
+// without its outcome established, the worker may still be executing it. Two
+// executions of the same plan collide on every artifact whose name is derived
+// from the plan: the clustering partition-stats object, keyed by planID alone,
+// and the text index, which lands on fixed names under a base path derived from
+// the pre-allocated output segment ID. Those are overwritten in place, and
+// neither manifest versioning nor GC can undo it. Give the retry its own IDs and
+// the collision is impossible by construction, no matter what the old worker is
+// still doing -- whatever it writes is unreferenced, and GC reclaims it.
+//
+// Why the triggerID is preserved. It is the ID ManualCompaction handed back to
+// the client, and GetCompactionState answers by looking up tasks under it,
+// reporting Completed as soon as none of them is still executing. A replacement
+// filed under a new triggerID would make the caller's poll report success while
+// the work had only just been re-queued. TriggerID is the work item; planID is
+// one attempt at it.
+//
+// Best effort by design. Every failure here leaves an ordinary abandoned task
+// behind -- its inputs already released by cleanup -- which the periodic trigger
+// picks up again. That includes losing the race for the input segments to
+// another task, which is not a failure at all: whoever won is doing this work.
+func (c *compactionInspector) buildReplacement(t CompactionTask) *datapb.CompactionTask {
+	old := t.GetTask()
+	log := mlog.With(
+		mlog.Int64("planID", old.GetPlanID()),
+		mlog.Int64("triggerID", old.GetTriggerID()),
+		mlog.String("type", old.GetType().String()))
+
+	// Whether a rebuild is owed at all was decided by the caller
+	// (compactionTaskOwedRebuild); a nil return here means only that it could
+	// not be built right now, which is why the caller retries the round rather
+	// than cleaning without one.
+
+	// Everything that can fail is done here, before the caller cleans the old
+	// attempt: past that point a failure has no way to give the work back,
+	// because the record that said it was owed is gone. That includes the queue
+	// check -- refusing here costs a round, refusing after the clean loses the
+	// work.
+	if c.isFull() {
+		log.RatedInfo(c.ctx, rate.Limit(60), "compaction task queue is full, postponing replan")
+		return nil
+	}
+
+	planID, err := c.allocator.AllocID(c.ctx)
+	if err != nil {
+		log.Warn(c.ctx, "failed to allocate planID for compaction replan", mlog.Err(err))
+		return nil
+	}
+
+	// Reserve the same number of output segment IDs the trigger sized this task
+	// for, without reproducing any of the per-type sizing rules: the count is the
+	// only thing that matters, and the old range already carries it.
+	newProto := proto.Clone(old).(*datapb.CompactionTask)
+	if r := old.GetPreAllocatedSegmentIDs(); r != nil && r.GetEnd() > r.GetBegin() {
+		begin, end, err := c.allocator.AllocN(r.GetEnd() - r.GetBegin())
+		if err != nil {
+			log.Warn(c.ctx, "failed to allocate output segment IDs for compaction replan", mlog.Err(err))
+			return nil
+		}
+		newProto.PreAllocatedSegmentIDs = &datapb.IDRange{Begin: begin, End: end}
+	}
+
+	newProto.PlanID = planID
+	newProto.State = datapb.CompactionTaskState_pipelining
+	newProto.NodeID = NullNodeID
+	newProto.RetryTimes = old.GetRetryTimes() + 1
+	newProto.FailReason = ""
+	newProto.EndTime = 0
+	// Results belong to the attempt that produced them. Carrying them over would
+	// let the new attempt's completion path adopt segments the old worker wrote
+	// under the old IDs.
+	newProto.ResultSegments = nil
+	newProto.TmpSegments = nil
+	// A clustering retry gets its own analyze task and re-runs the analysis.
+	//
+	// Carrying the old analyze task over would save a k-means pass, but it makes
+	// the old record's cleanup conditional on this function succeeding: cleanup
+	// has to be told to leave the analyze record alone BEFORE the replacement is
+	// known to exist, and this function has four ways to return without creating
+	// one -- including losing the race for the input segments, which is a normal
+	// outcome. Every one of those would strand the analyze record and its files
+	// with nothing left to reference them. Re-running the analysis costs a rare
+	// clustering retry some time; getting the ownership handoff wrong leaks
+	// forever, and only on the paths hardest to test.
+	if old.GetAnalyzeTaskID() > 0 {
+		analyzeTaskID, err := c.allocator.AllocID(c.ctx)
+		if err != nil {
+			log.Warn(c.ctx, "failed to allocate analyze task ID for compaction replan", mlog.Err(err))
+			return nil
+		}
+		newProto.AnalyzeTaskID = analyzeTaskID
+		// Clear the result of the previous analysis so the state machine runs it
+		// again: CreateTaskOnWorker only calls doAnalyze while AnalyzeVersion is 0.
+		newProto.AnalyzeVersion = 0
+	}
+
+	taskCreateTS, err := c.allocator.AllocTimestamp(c.ctx)
+	if err != nil {
+		log.Warn(c.ctx, "failed to allocate create timestamp for compaction replan", mlog.Err(err))
+		return nil
+	}
+	newProto.CreateTs = taskCreateTS
+	newProto.StartTime = tsoutil.PhysicalTime(taskCreateTS).Unix()
+
+	// Persist before the caller cleans, so the debt is durable at every instant:
+	// first the old record carries it, then both do, then only the new one. A
+	// crash in that window is recovered by loadMeta, which submits the new
+	// record and cleans the old one exactly as this round would have. What is
+	// left after the clean -- claiming the inputs and pushing onto the queue --
+	// touches no store and so cannot lose it.
+	if err := c.meta.SaveCompactionTask(c.ctx, newProto); err != nil {
+		log.Warn(c.ctx, "failed to persist the compaction replan", mlog.Err(err),
+			mlog.Int64("newPlanID", planID))
+		return nil
+	}
+
+	return newProto
+}
+
+// enqueueReplacement admits and persists a replacement built earlier, once
+// cleanup has released the inputs it needs to claim.
+func (c *compactionInspector) enqueueReplacement(replacement *datapb.CompactionTask) {
+	log := mlog.With(
+		mlog.Int64("newPlanID", replacement.GetPlanID()),
+		mlog.Int64("triggerID", replacement.GetTriggerID()),
+		mlog.String("type", replacement.GetType().String()))
+
+	// buildReplacement already wrote this record, so the path below deliberately
+	// does not go through enqueueCompaction: re-persisting it would add a
+	// metastore write that can fail after the work debt has nowhere else to live.
+	t, err := c.createCompactTask(replacement)
+	if err != nil {
+		// Admission is the last say on whether this work can still be done:
+		// ErrCompactionPlanConflict means another task claimed these inputs
+		// between cleanup releasing them and this call, and the rest mean the
+		// inputs are gone or protected. Either way this record has nothing left
+		// to do and is erased. If the erase fails it stays at pipelining, where
+		// the next loadMeta drops it on the same rejection.
+		log.Info(c.ctx, "compaction replan not admitted, erasing its record", mlog.Err(err))
+		if dropErr := c.meta.DropCompactionTask(c.ctx, replacement); dropErr != nil {
+			log.Warn(c.ctx, "failed to erase the inadmissible compaction replan", mlog.Err(dropErr))
+		}
+		return
+	}
+	if err := c.submitTask(t); err != nil {
+		// Lost the last queue slot to a concurrent enqueue -- buildReplacement
+		// checked. The record stays: it is the only remaining claim on this
+		// work, it reports as executing rather than as work that completed
+		// without running, and loadMeta resubmits it on the next restart. The
+		// inputs go back so the periodic trigger can pick them up meanwhile;
+		// whichever gets there first, the loser is dropped on the conflict.
+		c.meta.SetSegmentsCompacting(c.ctx, replacement.GetInputSegments(), false)
+		log.Warn(c.ctx, "compaction replan could not be queued, left for recovery", mlog.Err(err))
+		return
+	}
+	log.Info(c.ctx, "abandoned compaction attempt replanned under a fresh planID",
+		mlog.Int32("attempt", replacement.GetRetryTimes()))
 }
 
 func (c *compactionInspector) loopSchedule() {
 	interval := paramtable.Get().DataCoordCfg.CompactionScheduleInterval.GetAsDuration(time.Millisecond)
-	mlog.Info(context.TODO(), "compactionInspector start loop schedule", mlog.Duration("schedule interval", interval))
+	mlog.Info(c.ctx, "compactionInspector start loop schedule", mlog.Duration("schedule interval", interval))
 	defer c.stopWg.Done()
 
 	scheduleTicker := time.NewTicker(interval)
@@ -378,9 +756,13 @@ func (c *compactionInspector) loopSchedule() {
 	for {
 		select {
 		case <-c.stopCh:
-			mlog.Info(context.TODO(), "compactionInspector quit loop schedule")
+			mlog.Info(c.ctx, "compactionInspector quit loop schedule")
 			return
-
+		// The process-lifetime context: never canceled by a graceful stop
+		// (that path closes stopCh), only by the process being torn down.
+		case <-c.ctx.Done():
+			mlog.Info(c.ctx, "compactionInspector quit loop schedule, context done")
+			return
 		case <-scheduleTicker.C:
 			c.checkSchedule()
 		}
@@ -389,14 +771,17 @@ func (c *compactionInspector) loopSchedule() {
 
 func (c *compactionInspector) loopClean() {
 	interval := Params.DataCoordCfg.CompactionGCIntervalInSeconds.GetAsDuration(time.Second)
-	mlog.Info(context.TODO(), "compactionInspector start clean check loop", mlog.Any("gc interval", interval))
+	mlog.Info(c.ctx, "compactionInspector start clean check loop", mlog.Any("gc interval", interval))
 	defer c.stopWg.Done()
 	cleanTicker := time.NewTicker(interval)
 	defer cleanTicker.Stop()
 	for {
 		select {
 		case <-c.stopCh:
-			mlog.Info(context.TODO(), "Compaction inspector quit loopClean")
+			mlog.Info(c.ctx, "Compaction inspector quit loopClean")
+			return
+		case <-c.ctx.Done():
+			mlog.Info(c.ctx, "Compaction inspector quit loopClean, context done")
 			return
 		case <-cleanTicker.C:
 			c.Clean()
@@ -411,17 +796,17 @@ func (c *compactionInspector) Clean() {
 
 func (c *compactionInspector) cleanCompactionTaskMeta() {
 	// gc clustering compaction tasks
-	triggers := c.meta.GetCompactionTasks(context.TODO())
+	triggers := c.meta.GetCompactionTasks(c.ctx)
 	for _, tasks := range triggers {
 		for _, task := range tasks {
 			if task.State == datapb.CompactionTaskState_cleaned {
 				duration := time.Since(time.Unix(task.StartTime, 0)).Seconds()
 				if duration > Params.DataCoordCfg.CompactionDropToleranceInSeconds.GetAsDuration(time.Second).Seconds() {
 					// try best to delete meta
-					err := c.meta.DropCompactionTask(context.TODO(), task)
-					mlog.Debug(context.TODO(), "drop compaction task meta", mlog.Int64("planID", task.PlanID))
+					err := c.meta.DropCompactionTask(c.ctx, task)
+					mlog.Debug(c.ctx, "drop compaction task meta", mlog.Int64("planID", task.PlanID))
 					if err != nil {
-						mlog.Warn(context.TODO(), "fail to drop task", mlog.Int64("planID", task.PlanID), mlog.Err(err))
+						mlog.Warn(c.ctx, "fail to drop task", mlog.Int64("planID", task.PlanID), mlog.Err(err))
 					}
 				}
 			}
@@ -430,7 +815,7 @@ func (c *compactionInspector) cleanCompactionTaskMeta() {
 }
 
 func (c *compactionInspector) cleanPartitionStats() error {
-	mlog.Debug(context.TODO(), "start gc partitionStats meta and files")
+	mlog.Debug(c.ctx, "start gc partitionStats meta and files")
 	// gc partition stats
 	channelPartitionStatsInfos := make(map[string][]*datapb.PartitionStatsInfo)
 	unusedPartStats := make([]*datapb.PartitionStatsInfo, 0)
@@ -450,13 +835,13 @@ func (c *compactionInspector) cleanPartitionStats() error {
 		}
 		channelPartitionStatsInfos[channel] = append(channelPartitionStatsInfos[channel], info)
 	}
-	mlog.Debug(context.TODO(), "channels with PartitionStats meta", mlog.Int("len", len(channelPartitionStatsInfos)))
+	mlog.Debug(c.ctx, "channels with PartitionStats meta", mlog.Int("len", len(channelPartitionStatsInfos)))
 
 	for _, info := range unusedPartStats {
-		mlog.Debug(context.TODO(), "collection has been dropped, remove partition stats",
+		mlog.Debug(c.ctx, "collection has been dropped, remove partition stats",
 			mlog.Int64("collID", info.GetCollectionID()))
-		if err := c.meta.CleanPartitionStatsInfo(context.TODO(), info); err != nil {
-			mlog.Warn(context.TODO(), "gcPartitionStatsInfo fail", mlog.Err(err))
+		if err := c.meta.CleanPartitionStatsInfo(c.ctx, info); err != nil {
+			mlog.Warn(c.ctx, "gcPartitionStatsInfo fail", mlog.Err(err))
 			return err
 		}
 	}
@@ -465,12 +850,12 @@ func (c *compactionInspector) cleanPartitionStats() error {
 		sort.Slice(infos, func(i, j int) bool {
 			return infos[i].Version > infos[j].Version
 		})
-		mlog.Debug(context.TODO(), "PartitionStats in channel", mlog.String("channel", channel), mlog.Int("len", len(infos)))
+		mlog.Debug(c.ctx, "PartitionStats in channel", mlog.String("channel", channel), mlog.Int("len", len(infos)))
 		if len(infos) > 2 {
 			for i := 2; i < len(infos); i++ {
 				info := infos[i]
-				if err := c.meta.CleanPartitionStatsInfo(context.TODO(), info); err != nil {
-					mlog.Warn(context.TODO(), "gcPartitionStatsInfo fail", mlog.Err(err))
+				if err := c.meta.CleanPartitionStatsInfo(c.ctx, info); err != nil {
+					mlog.Warn(c.ctx, "gcPartitionStatsInfo fail", mlog.Err(err))
 					return err
 				}
 			}
@@ -487,15 +872,15 @@ func (c *compactionInspector) stop() {
 }
 
 func (c *compactionInspector) removeTasksByChannel(channel string) {
-	mlog.Info(context.TODO(), "removing tasks by channel", mlog.String("channel", channel))
+	mlog.Info(c.ctx, "removing tasks by channel", mlog.String("channel", channel))
 	c.queueTasks.RemoveAll(func(task CompactionTask) bool {
-		if task.GetTaskProto().GetChannel() == channel {
-			mlog.Info(context.TODO(), "Compaction inspector removing tasks by channel",
+		if task.GetTask().GetChannel() == channel {
+			mlog.Info(c.ctx, "Compaction inspector removing tasks by channel",
 				mlog.String("channel", channel),
-				mlog.Int64("planID", task.GetTaskProto().GetPlanID()),
-				mlog.Int64("node", task.GetTaskProto().GetNodeID()),
+				mlog.Int64("planID", task.GetTask().GetPlanID()),
+				mlog.Int64("node", task.GetTask().GetNodeID()),
 			)
-			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", task.GetTaskProto().GetNodeID()), task.GetTaskProto().GetType().String(), metrics.Pending).Dec()
+			metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(task.GetTask().GetNodeID()), task.GetTask().GetType().String(), metrics.Pending).Dec()
 			return true
 		}
 		return false
@@ -503,16 +888,16 @@ func (c *compactionInspector) removeTasksByChannel(channel string) {
 
 	c.executingGuard.Lock()
 	for id, task := range c.executingTasks {
-		mlog.Info(context.TODO(), "Compaction inspector removing tasks by channel",
-			mlog.String("channel", channel), mlog.Int64("planID", id), mlog.Any("task_channel", task.GetTaskProto().GetChannel()))
-		if task.GetTaskProto().GetChannel() == channel {
-			mlog.Info(context.TODO(), "Compaction inspector removing tasks by channel",
+		mlog.Info(c.ctx, "Compaction inspector removing tasks by channel",
+			mlog.String("channel", channel), mlog.Int64("planID", id), mlog.Any("task_channel", task.GetTask().GetChannel()))
+		if task.GetTask().GetChannel() == channel {
+			mlog.Info(c.ctx, "Compaction inspector removing tasks by channel",
 				mlog.String("channel", channel),
-				mlog.Int64("planID", task.GetTaskProto().GetPlanID()),
-				mlog.Int64("node", task.GetTaskProto().GetNodeID()),
+				mlog.Int64("planID", task.GetTask().GetPlanID()),
+				mlog.Int64("node", task.GetTask().GetNodeID()),
 			)
 			delete(c.executingTasks, id)
-			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", task.GetTaskProto().GetNodeID()), task.GetTaskProto().GetType().String(), metrics.Executing).Dec()
+			metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(task.GetTask().GetNodeID()), task.GetTask().GetType().String(), metrics.Executing).Dec()
 		}
 	}
 	c.executingGuard.Unlock()
@@ -522,24 +907,27 @@ func (c *compactionInspector) submitTask(t CompactionTask) error {
 	if err := c.queueTasks.Enqueue(t); err != nil {
 		return err
 	}
-	metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Inc()
+	metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(t.GetTask().GetNodeID()), t.GetTask().GetType().String(), metrics.Pending).Inc()
 	return nil
 }
 
 // restoreTask used to restore Task from etcd
 func (c *compactionInspector) restoreTask(t CompactionTask) {
+	// A restored task already owns its worker, and this PR never re-dispatches
+	// one, so this label is the same one its completion decrements.
+	metricNode := t.GetTask().GetNodeID()
 	c.executingGuard.Lock()
-	c.executingTasks[t.GetTaskProto().GetPlanID()] = t
+	c.executingTasks[t.GetTask().GetPlanID()] = t
 	c.scheduler.Enqueue(t)
 	c.executingGuard.Unlock()
-	metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Executing).Inc()
+	metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(metricNode), t.GetTask().GetType().String(), metrics.Executing).Inc()
 }
 
 // getCompactionTask return compaction
 func (c *compactionInspector) getCompactionTask(planID int64) CompactionTask {
 	var t CompactionTask = nil
 	c.queueTasks.ForEach(func(task CompactionTask) {
-		if task.GetTaskProto().GetPlanID() == planID {
+		if task.GetTask().GetPlanID() == planID {
 			t = task
 		}
 	})
@@ -559,62 +947,103 @@ func (c *compactionInspector) enqueueCompaction(task *datapb.CompactionTask) err
 	if err != nil {
 		// Conflict is normal
 		if errors.Is(err, merr.ErrCompactionPlanConflict) {
-			log.RatedInfo(context.TODO(), rate.Limit(60), "Failed to create compaction task, compaction plan conflict", mlog.Err(err))
+			log.RatedInfo(c.ctx, rate.Limit(60), "Failed to create compaction task, compaction plan conflict", mlog.Err(err))
 		} else {
-			log.Warn(context.TODO(), "Failed to create compaction task, unable to create compaction task", mlog.Err(err))
+			log.Warn(c.ctx, "Failed to create compaction task, unable to create compaction task", mlog.Err(err))
 		}
 		return err
 	}
 
-	taskCreateTS, err := c.allocator.AllocTimestamp(context.TODO())
+	// Check the queue before persisting anything. submitTask can only fail by
+	// finding the queue full, and once the record is on disk a failure there
+	// leaves it with nothing to drive it: not in any queue, yet still
+	// pipelining, which the trigger reports as executing until a restart
+	// happens to resubmit it. Checking first turns that from a routine outcome
+	// into a lost race with a concurrent enqueue, and the erase below is what
+	// covers the remainder.
+	if c.isFull() {
+		c.meta.SetSegmentsCompacting(c.ctx, t.GetTask().GetInputSegments(), false)
+		log.RatedInfo(c.ctx, rate.Limit(60), "compaction task queue is full, not enqueuing")
+		return merr.WrapErrServiceQuotaExceeded("compaction task queue is full")
+	}
+
+	taskCreateTS, err := c.allocator.AllocTimestamp(c.ctx)
 	if err != nil {
-		c.meta.SetSegmentsCompacting(context.TODO(), t.GetTaskProto().GetInputSegments(), false)
-		log.Warn(context.TODO(), "Failed to enqueue compaction task, unable to allocate task create timestamp", mlog.Err(err))
+		c.meta.SetSegmentsCompacting(c.ctx, t.GetTask().GetInputSegments(), false)
+		log.Warn(c.ctx, "Failed to enqueue compaction task, unable to allocate task create timestamp", mlog.Err(err))
 		return err
 	}
 	startTime := tsoutil.PhysicalTime(taskCreateTS).Unix()
 	t.SetTask(t.ShadowClone(setStartTime(startTime), setCreateTs(taskCreateTS)))
 	err = t.SaveTaskMeta()
 	if err != nil {
-		c.meta.SetSegmentsCompacting(context.TODO(), t.GetTaskProto().GetInputSegments(), false)
-		log.Warn(context.TODO(), "Failed to enqueue compaction task, unable to save task meta", mlog.Err(err))
+		c.meta.SetSegmentsCompacting(c.ctx, t.GetTask().GetInputSegments(), false)
+		log.Warn(c.ctx, "Failed to enqueue compaction task, unable to save task meta", mlog.Err(err))
 		return err
 	}
 	if err = c.submitTask(t); err != nil {
-		log.Warn(context.TODO(), "submit compaction task failed", mlog.Err(err))
-		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		log.Warn(c.ctx, "submit compaction task failed", mlog.Err(err))
+		c.meta.SetSegmentsCompacting(context.Background(), t.GetTask().GetInputSegments(), false)
+		// Erase the record too. It was persisted a few lines above and is now
+		// in no queue, so nothing will ever drive it: it would sit at
+		// pipelining -- which GetCompactionState still counts as executing --
+		// until a restart, where loadMeta happens to resubmit it. Dropping it
+		// puts the work back where an enqueue that failed before persisting
+		// would have left it: with the trigger, to be found again.
+		if dropErr := c.meta.DropCompactionTask(context.Background(), t.GetTask()); dropErr != nil {
+			log.Warn(c.ctx, "failed to erase the unqueueable compaction task",
+				mlog.Err(dropErr))
+		}
 		return err
 	}
-	log.Info(context.TODO(), "Compaction plan submitted")
+	log.Info(c.ctx, "Compaction plan submitted")
 	return nil
 }
 
-// set segments compacting, one segment can only participate one compactionTask
-func (c *compactionInspector) createCompactTask(t *datapb.CompactionTask) (CompactionTask, error) {
-	var task CompactionTask
+// buildCompactTask wraps a persisted task in its behavior, and nothing more. It
+// is deliberately separate from admission: a terminal task recovered at startup
+// still owes its inputs their segment lock, and must be reachable even when it
+// could no longer be admitted.
+func (c *compactionInspector) buildCompactTask(t *datapb.CompactionTask) (CompactionTask, error) {
 	switch t.GetType() {
 	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
-		task = newMixCompactionTask(t, c.allocator, c.meta, c.ievm)
+		return newMixCompactionTask(t, c.allocator, c.meta, c.ievm), nil
 	case datapb.CompactionType_Level0DeleteCompaction:
-		task = newL0CompactionTask(t, c.allocator, c.meta)
+		return newL0CompactionTask(t, c.allocator, c.meta), nil
 	case datapb.CompactionType_ClusteringCompaction:
-		task = newClusteringCompactionTask(t, c.allocator, c.meta, c.handler, c.analyzeScheduler, c.ievm)
+		return newClusteringCompactionTask(t, c.allocator, c.meta, c.handler, c.scheduler, c.ievm), nil
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
-		task = newBumpSchemaVersionTask(t, c.allocator, c.meta, c.ievm)
+		return newBumpSchemaVersionTask(t, c.allocator, c.meta, c.ievm), nil
 	default:
 		return nil, merr.WrapErrIllegalCompactionPlan("illegal compaction type")
 	}
+}
+
+// admitCompactTask decides whether a task may execute and claims its inputs.
+// Only tasks that are going to run go through it.
+func (c *compactionInspector) admitCompactTask(t *datapb.CompactionTask) error {
 	// Revalidate input and snapshot state at admission so a protection change
 	// after planning cannot enter the task queue unchecked.
 	if err := c.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t); err != nil {
-		return nil, err
+		return err
 	}
-	exist, succeed := c.meta.CheckAndSetSegmentsCompacting(context.TODO(), t.GetInputSegments())
+	exist, succeed := c.meta.CheckAndSetSegmentsCompacting(c.ctx, t.GetInputSegments())
 	if !exist {
-		return nil, merr.WrapErrIllegalCompactionPlan("segment not exist")
+		return merr.WrapErrIllegalCompactionPlan("segment not exist")
 	}
 	if !succeed {
-		return nil, merr.WrapErrCompactionPlanConflict("segment is compacting")
+		return merr.WrapErrCompactionPlanConflict("segment is compacting")
+	}
+	return nil
+}
+
+func (c *compactionInspector) createCompactTask(t *datapb.CompactionTask) (CompactionTask, error) {
+	task, err := c.buildCompactTask(t)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.admitCompactTask(t); err != nil {
+		return nil, err
 	}
 	return task, nil
 }
@@ -628,47 +1057,76 @@ func (c *compactionInspector) checkCompaction() error {
 	// Get executing executingTasks before GetCompactionState from DataNode to prevent false failure,
 	//  for DC might add new task while GetCompactionState.
 
-	var finishedTasks []CompactionTask
+	type finishedCompactionTask struct {
+		task         CompactionTask
+		needsCleanup bool
+	}
+	var finishedTasks []finishedCompactionTask
 	c.executingGuard.RLock()
 	for _, t := range c.executingTasks {
 		c.checkDelay(t)
-		finished := t.Process()
-		if finished {
-			finishedTasks = append(finishedTasks, t)
+		// Decide cleanup from immutable snapshots taken around Process, never from
+		// a later re-read. Between this loop and the cleaningTasks insert below the
+		// lock is released, and a scheduler callback that fails to probe its
+		// worker historically rewrote a terminal state back to pipelining (the
+		// terminal-state guards now stop that, but the snapshot keeps this
+		// decision independent of any later write). A task removed
+		// from executingTasks without entering cleaningTasks is never cleaned, so
+		// its input segments stay isCompacting until DataCoord restarts.
+		// The scheduler owns this task's state; borrow it under its per-task
+		// lock so Process cannot interleave with a worker callback. Never wait:
+		// a task whose callback is mid-RPC simply gets its round skipped.
+		planID := t.GetTask().GetPlanID()
+		var stateBeforeProcess, stateAfterProcess datapb.CompactionTaskState
+		var finished bool
+		if !c.scheduler.TryUpdate(planID, func() {
+			stateBeforeProcess = t.GetTask().GetState()
+			finished = t.Process()
+			stateAfterProcess = t.GetTask().GetState()
+		}) {
+			continue
+		}
+		needsCleanup := compactionTaskNeedsCleanup(stateBeforeProcess) ||
+			compactionTaskNeedsCleanup(stateAfterProcess)
+		if finished || needsCleanup {
+			finishedTasks = append(finishedTasks, finishedCompactionTask{
+				task:         t,
+				needsCleanup: needsCleanup,
+			})
 		}
 	}
 	c.executingGuard.RUnlock()
 
 	// delete all finished
 	c.executingGuard.Lock()
-	for _, t := range finishedTasks {
-		delete(c.executingTasks, t.GetTaskProto().GetPlanID())
-		mlog.Info(context.TODO(), "compaction task finished",
-			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-			mlog.String("type", t.GetTaskProto().GetType().String()),
-			mlog.String("state", t.GetTaskProto().GetState().String()),
-			mlog.String("channel", t.GetTaskProto().GetChannel()),
+	for _, finishedTask := range finishedTasks {
+		t := finishedTask.task
+		delete(c.executingTasks, t.GetTask().GetPlanID())
+		mlog.Info(c.ctx, "compaction task finished",
+			mlog.Int64("planID", t.GetTask().GetPlanID()),
+			mlog.String("type", t.GetTask().GetType().String()),
+			mlog.String("state", t.GetTask().GetState().String()),
+			mlog.String("channel", t.GetTask().GetChannel()),
 			mlog.String("label", t.GetLabel()),
-			mlog.FieldNodeID(t.GetTaskProto().GetNodeID()),
-			mlog.Int64s("inputSegments", t.GetTaskProto().GetInputSegments()),
-			mlog.String("reason", t.GetTaskProto().GetFailReason()),
+			mlog.FieldNodeID(t.GetTask().GetNodeID()),
+			mlog.Int64s("inputSegments", t.GetTask().GetInputSegments()),
+			mlog.String("reason", t.GetTask().GetFailReason()),
 		)
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Executing).Dec()
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", t.GetTaskProto().GetNodeID()), t.GetTaskProto().GetType().String(), metrics.Done).Inc()
+		metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(t.GetTask().GetNodeID()), t.GetTask().GetType().String(), metrics.Executing).Dec()
+		metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(t.GetTask().GetNodeID()), t.GetTask().GetType().String(), metrics.Done).Inc()
 	}
 	c.executingGuard.Unlock()
 
 	// insert task need to clean
 	c.cleaningGuard.Lock()
-	for _, t := range finishedTasks {
-		if t.GetTaskProto().GetState() == datapb.CompactionTaskState_failed ||
-			t.GetTaskProto().GetState() == datapb.CompactionTaskState_timeout ||
-			t.GetTaskProto().GetState() == datapb.CompactionTaskState_completed {
-			mlog.Info(context.TODO(), "task need to clean",
-				mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()),
-				mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-				mlog.String("state", t.GetTaskProto().GetState().String()))
-			c.cleaningTasks[t.GetTaskProto().GetPlanID()] = t
+	for _, finishedTask := range finishedTasks {
+		t := finishedTask.task
+		if finishedTask.needsCleanup {
+			mlog.Info(c.ctx, "task need to clean",
+				mlog.FieldCollectionID(t.GetTask().GetCollectionID()),
+				mlog.Int64("planID", t.GetTask().GetPlanID()),
+				mlog.String("state", t.GetTask().GetState().String()))
+			c.cleaningTasks[t.GetTask().GetPlanID()] = t
 		}
 	}
 	c.cleaningGuard.Unlock()
@@ -680,37 +1138,121 @@ func (c *compactionInspector) checkCompaction() error {
 // while compactionInspector.Clean is to do garbage collection for cleaned tasks
 func (c *compactionInspector) cleanFailedTasks() {
 	c.cleaningGuard.RLock()
-	cleanedTasks := make([]CompactionTask, 0)
-	for _, t := range c.cleaningTasks {
-		clean := t.Clean()
-		if clean {
-			cleanedTasks = append(cleanedTasks, t)
-		}
-	}
+	tasks := lo.Values(c.cleaningTasks)
 	c.cleaningGuard.RUnlock()
-	c.cleaningGuard.Lock()
-	for _, t := range cleanedTasks {
-		delete(c.cleaningTasks, t.GetTaskProto().GetPlanID())
+
+	for _, t := range tasks {
+		planID := t.GetTask().GetPlanID()
+		select {
+		case <-c.stopCh:
+			return
+		default:
+		}
+		// Cleanup persists metadata and may have to wait out an in-flight worker
+		// callback, so it must not run inline: the caller is the single
+		// checkSchedule goroutine that also drives checkCompaction and schedule
+		// for every other compaction task. One slow cleanup would stall them all.
+		//
+		// Membership in cleaningInFlight IS the cleanup slot, taken under the
+		// guard before spawning: the same check bounds the fan-out and keeps a
+		// task from being dispatched twice while its previous attempt still
+		// runs, and a dispatch that finds no slot spawns nothing -- there is no
+		// goroutine parked on a semaphore to drain at shutdown.
+		c.cleaningGuard.Lock()
+		_, busy := c.cleaningInFlight[planID]
+		full := len(c.cleaningInFlight) >= maxConcurrentCleanups
+		if !busy && !full {
+			c.cleaningInFlight[planID] = struct{}{}
+		}
+		c.cleaningGuard.Unlock()
+		if busy || full {
+			continue
+		}
+		// In production this runs on the loopSchedule goroutine, which holds a
+		// stopWg count of its own, so Add never races the Wait inside stop().
+		c.stopWg.Add(1)
+		go func(t CompactionTask, planID int64) {
+			defer c.stopWg.Done()
+			defer func() {
+				c.cleaningGuard.Lock()
+				delete(c.cleaningInFlight, planID)
+				c.cleaningGuard.Unlock()
+			}()
+			// Build and persist the replacement BEFORE cleaning, and abandon
+			// the whole round if that fails. Clean() overwrites the state with
+			// cleaned, which is the record's last claim that the work is owed;
+			// unless the replacement is already durable by then, a failure
+			// afterwards leaves the trigger with nothing under it, reporting
+			// Completed for work that never ran. Leaving the task retrying
+			// instead costs one round and the next one tries again.
+			var replacement *datapb.CompactionTask
+			if compactionTaskOwedRebuild(t.GetTask()) {
+				if replacement = c.buildReplacement(t); replacement == nil {
+					return
+				}
+			}
+
+			// Finalize drops the task from dispatch first, so no further plan can
+			// be handed to a worker, then runs cleanup under the same per-task
+			// lock as the callbacks -- waiting for any in-flight one to drain.
+			cleaned := false
+			c.scheduler.Finalize(planID, func() { cleaned = t.Clean() })
+			if !cleaned {
+				// The old record still says the work is owed, so the next round
+				// builds the replacement again -- erase this one or a cleanup
+				// that keeps failing for a reason of its own (clustering drops
+				// partition stats from object storage, which can fail while the
+				// metastore is fine) leaves a record behind every round.
+				if replacement != nil {
+					if dropErr := c.meta.DropCompactionTask(c.ctx, replacement); dropErr != nil {
+						mlog.Warn(c.ctx, "failed to erase the replan of a task that could not be cleaned",
+							mlog.Int64("planID", planID),
+							mlog.Int64("newPlanID", replacement.GetPlanID()),
+							mlog.Err(dropErr))
+					}
+				}
+				return
+			}
+			// Release ownership before anything slow: deleting from cleaningTasks
+			// lifts the channel/label exclusion, and returning frees the cleanup
+			// slot. Cleanup is complete at this point -- the releases below are
+			// worker housekeeping and must not pin cleanup resources on an RPC.
+			c.cleaningGuard.Lock()
+			delete(c.cleaningTasks, planID)
+			c.cleaningGuard.Unlock()
+			// Finalize took the task out of dispatch, so the scheduler's own
+			// terminal-state branch will never send DropTaskOnWorker.
+			c.releaseWorkerResources(t.GetTask())
+
+			// Claim the inputs for the replacement last, now that cleanup has
+			// released them and the old attempt's worker-side resources are
+			// handed back, so the retry starts from a clean slate on both sides.
+			if replacement != nil {
+				c.enqueueReplacement(replacement)
+			}
+		}(t, planID)
 	}
-	c.cleaningGuard.Unlock()
 }
 
-// isFull return true if the task pool is full
+// isFull reports whether the queue can take no more work. Capacity 0 means
+// unbounded -- the same reading CompactionQueue.Enqueue uses, and the two must
+// not disagree: a stricter isFull would reject every new compaction while
+// Enqueue happily accepted the recovered ones.
 func (c *compactionInspector) isFull() bool {
-	return c.queueTasks.Len() >= c.queueTasks.capacity
+	return c.queueTasks.capacity > 0 && c.queueTasks.Len() >= c.queueTasks.capacity
 }
 
 func (c *compactionInspector) checkDelay(t CompactionTask) {
-	maxExecDuration := maxCompactionTaskExecutionDuration[t.GetTaskProto().GetType()]
-	startTime := time.Unix(t.GetTaskProto().GetStartTime(), 0)
+	maxExecDuration := maxCompactionTaskExecutionDuration[t.GetTask().GetType()]
+	startTime := time.Unix(t.GetTask().GetStartTime(), 0)
 	execDuration := time.Since(startTime)
 	if execDuration >= maxExecDuration {
-		mlog.RatedWarn(context.TODO(), rate.Limit(60), "compaction task is delay",
-			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-			mlog.String("type", t.GetTaskProto().GetType().String()),
-			mlog.String("state", t.GetTaskProto().GetState().String()),
-			mlog.FieldVChannel(t.GetTaskProto().GetChannel()),
-			mlog.FieldNodeID(t.GetTaskProto().GetNodeID()),
+		mlog.RatedWarn(c.ctx, rate.Limit(60), "compaction task is delay",
+			mlog.Int64("planID", t.GetTask().GetPlanID()),
+			mlog.String("type", t.GetTask().GetType().String()),
+			mlog.String("state", t.GetTask().GetState().String()),
+			mlog.FieldVChannel(t.GetTask().GetChannel()),
+			mlog.FieldNodeID(t.GetTask().GetNodeID()),
 			mlog.Time("startTime", startTime),
 			mlog.Duration("execDuration", execDuration))
 	}
@@ -745,31 +1287,12 @@ type compactionTaskFilter func(task CompactionTask) bool
 
 func CollectionIDCompactionTaskFilter(collectionID int64) compactionTaskFilter {
 	return func(task CompactionTask) bool {
-		return task.GetTaskProto().GetCollectionID() == collectionID
+		return task.GetTask().GetCollectionID() == collectionID
 	}
 }
 
 func L0CompactionCompactionTaskFilter() compactionTaskFilter {
 	return func(task CompactionTask) bool {
-		return task.GetTaskProto().GetType() == datapb.CompactionType_Level0DeleteCompaction
+		return task.GetTask().GetType() == datapb.CompactionType_Level0DeleteCompaction
 	}
-}
-
-var (
-	ioPool         *conc.Pool[any]
-	ioPoolInitOnce sync.Once
-)
-
-func initIOPool() {
-	capacity := Params.DataNodeCfg.IOConcurrency.GetAsInt()
-	if capacity > 32 {
-		capacity = 32
-	}
-	// error only happens with negative expiry duration or with negative pre-alloc size.
-	ioPool = conc.NewPool[any](capacity)
-}
-
-func getOrCreateIOPool() *conc.Pool[any] {
-	ioPoolInitOnce.Do(initIOPool)
-	return ioPool
 }

@@ -57,13 +57,13 @@ func TestCompactionQueue(t *testing.T) {
 
 		task, err := cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, int64(1), task.GetTaskProto().GetPlanID())
+		assert.Equal(t, int64(1), task.GetTask().GetPlanID())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, int64(2), task.GetTaskProto().GetPlanID())
+		assert.Equal(t, int64(2), task.GetTask().GetPlanID())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, int64(3), task.GetTaskProto().GetPlanID())
+		assert.Equal(t, int64(3), task.GetTask().GetPlanID())
 	})
 
 	t.Run("level prioritizer", func(t *testing.T) {
@@ -79,13 +79,13 @@ func TestCompactionQueue(t *testing.T) {
 
 		task, err := cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTask().GetType())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_MixCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_MixCompaction, task.GetTask().GetType())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_ClusteringCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_ClusteringCompaction, task.GetTask().GetType())
 	})
 
 	t.Run("mix first prioritizer", func(t *testing.T) {
@@ -101,13 +101,13 @@ func TestCompactionQueue(t *testing.T) {
 
 		task, err := cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_MixCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_MixCompaction, task.GetTask().GetType())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTask().GetType())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_ClusteringCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_ClusteringCompaction, task.GetTask().GetType())
 	})
 
 	t.Run("update prioritizer", func(t *testing.T) {
@@ -123,15 +123,15 @@ func TestCompactionQueue(t *testing.T) {
 
 		task, err := cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTaskProto().GetType())
+		assert.Equal(t, datapb.CompactionType_Level0DeleteCompaction, task.GetTask().GetType())
 
 		cq.UpdatePrioritizer(DefaultPrioritizer)
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, int64(2), task.GetTaskProto().GetPlanID())
+		assert.Equal(t, int64(2), task.GetTask().GetPlanID())
 		task, err = cq.Dequeue()
 		assert.NoError(t, err)
-		assert.Equal(t, int64(3), task.GetTaskProto().GetPlanID())
+		assert.Equal(t, int64(3), task.GetTask().GetPlanID())
 	})
 }
 

@@ -192,11 +192,11 @@ func (q *CompactionQueue) Len() int {
 
 var (
 	DefaultPrioritizer Prioritizer = func(task CompactionTask) int {
-		return int(task.GetTaskProto().GetPlanID())
+		return int(task.GetTask().GetPlanID())
 	}
 
 	LevelPrioritizer Prioritizer = func(task CompactionTask) int {
-		switch task.GetTaskProto().GetType() {
+		switch task.GetTask().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction:
 			return 1
 		case datapb.CompactionType_MixCompaction:
@@ -211,7 +211,7 @@ var (
 	}
 
 	MixFirstPrioritizer Prioritizer = func(task CompactionTask) int {
-		switch task.GetTaskProto().GetType() {
+		switch task.GetTask().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction:
 			return 10
 		case datapb.CompactionType_MixCompaction:
