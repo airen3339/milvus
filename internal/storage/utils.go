@@ -897,7 +897,7 @@ func ColumnBasedInsertMsgToInsertData(msg *msgstream.InsertMsg, collSchema *sche
 			fieldData = &UUIDFieldData{
 				Data:      data,
 				DataType:  schemapb.DataType_UUID,
-				ValidData: srcField.GetValidData(),
+				ValidData: typeutil.GetFieldDataValidData(srcField),
 				Nullable:  field.GetNullable(),
 			}
 
