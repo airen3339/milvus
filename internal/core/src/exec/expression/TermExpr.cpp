@@ -116,6 +116,10 @@ PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             }
             break;
         }
+        case DataType::UUID: {
+            result = ExecVisitorImpl<UUID>(context);
+            break;
+        }
         case DataType::JSON: {
             span.GetSpan()->SetAttribute("json_filter_expr_type", "term");
             if (expr_->vals_.size() == 0) {
@@ -225,6 +229,19 @@ PhyTermFilterExpr::InitPkCacheOffset() {
             auto dst_ids = id_array->mutable_str_id();
             for (const auto& id : expr_->vals_) {
                 dst_ids->add_data(GetValueFromProto<std::string>(id));
+            }
+            break;
+        }
+        case DataType::UUID: {
+            if (CanSkipSegment<UUID>()) {
+                return;
+            }
+            auto dst_ids = id_array->mutable_uuid_id();
+            for (const auto& id : expr_->vals_) {
+                auto s = GetValueFromProto<std::string>(id);
+                auto uuid = UUID::FromString(s);
+                dst_ids->add_data()->assign(
+                    reinterpret_cast<const char*>(uuid.data.data()), 16);
             }
             break;
         }
@@ -1296,7 +1313,8 @@ PhyTermFilterExpr::DetermineExecPath() {
     // it (a term set of exact values is better served by the scan / an equality
     // index), while INVERTED and the others accept it (base default). FMINDEX is
     // VARCHAR-only, so only the string path needs the check.
-    if ((data_type == DataType::VARCHAR || data_type == DataType::TEXT) &&
+    if ((data_type == DataType::VARCHAR || data_type == DataType::TEXT ||
+         data_type == DataType::UUID) &&
         !SegmentExpr::CanUseIndexForOp<std::string>(
             proto::plan::OpType::Equal)) {
         exec_path_ = ExprExecPath::RawData;
@@ -1336,6 +1354,7 @@ PhyTermFilterExpr::PrefetchRawData() {
             PrefetchRawData<double>();
             break;
         case DataType::VARCHAR:
+        case DataType::UUID:
             if (segment_->type() == SegmentType::Growing &&
                 !storage::MmapManager::GetInstance()
                      .GetMmapConfig()

@@ -17,6 +17,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"reflect"
@@ -452,6 +453,11 @@ func validateDimension(field *schemapb.FieldSchema) error {
 }
 
 func validateMaxLengthPerRow(collectionName string, field *schemapb.FieldSchema) error {
+	// UUID is fixed-length: canonical form is exactly 36 bytes,
+	// so no max_length type param is required.
+	if typeutil.IsUUIDType(field.DataType) || typeutil.IsUUIDType(field.ElementType) {
+		return nil
+	}
 	exist := false
 	for _, param := range field.TypeParams {
 		if param.Key != common.MaxLengthKey {
@@ -565,6 +571,8 @@ func validateElementType(dataType schemapb.DataType) error {
 		return nil
 	case schemapb.DataType_String:
 		return merr.WrapErrParameterInvalidMsg("string data type not supported yet, please use VarChar type instead")
+	case schemapb.DataType_UUID:
+		return merr.WrapErrParameterInvalidMsg("array element type UUID is not supported in this phase")
 	case schemapb.DataType_None:
 		return merr.WrapErrParameterInvalidMsg("element data type None is not valid")
 	}
@@ -607,6 +615,9 @@ func ValidateFieldAutoID(coll *schemapb.CollectionSchema) error {
 			if !field.IsPrimaryKey {
 				return merr.WrapErrParameterInvalidMsg("only primary field can speficy AutoID with true, field name = %s", field.Name)
 			}
+			if field.DataType == schemapb.DataType_UUID {
+				return merr.WrapErrParameterInvalidMsg("autoID is not supported for UUID primary key, use Int64 instead")
+			}
 		}
 	}
 	for _, structArrayField := range coll.StructArrayFields {
@@ -636,7 +647,9 @@ func ValidateField(field *schemapb.FieldSchema, schema *schemapb.CollectionSchem
 	// valid max length per row parameters
 	// if max_length not specified, return error
 	if field.DataType == schemapb.DataType_VarChar ||
-		(field.GetDataType() == schemapb.DataType_Array && field.GetElementType() == schemapb.DataType_VarChar) {
+		field.DataType == schemapb.DataType_UUID ||
+		(field.GetDataType() == schemapb.DataType_Array &&
+			(field.GetElementType() == schemapb.DataType_VarChar || field.GetElementType() == schemapb.DataType_UUID)) {
 		err = validateMaxLengthPerRow(schema.Name, field)
 		if err != nil {
 			return err
@@ -707,7 +720,7 @@ func ValidateFieldsInStruct(field *schemapb.FieldSchema, schema *schemapb.Collec
 
 	// valid max length per row parameters
 	// if max_length not specified, return error
-	if field.ElementType == schemapb.DataType_VarChar {
+	if field.ElementType == schemapb.DataType_VarChar || field.ElementType == schemapb.DataType_UUID {
 		err = validateMaxLengthPerRow(schema.Name, field)
 		if err != nil {
 			return err
@@ -801,9 +814,9 @@ func validatePrimaryKey(coll *schemapb.CollectionSchema) error {
 				return merr.WrapErrParameterInvalidMsg("there are more than one primary key, field name = %s, %s", coll.Fields[idx].Name, field.Name)
 			}
 
-			// The type of the primary key field can only be int64 and varchar
-			if field.DataType != schemapb.DataType_Int64 && field.DataType != schemapb.DataType_VarChar {
-				return merr.WrapErrParameterInvalidMsg("the data type of primary key should be Int64 or VarChar")
+			// The type of the primary key field can only be int64, varchar, and uuid
+			if field.DataType != schemapb.DataType_Int64 && field.DataType != schemapb.DataType_VarChar && field.DataType != schemapb.DataType_UUID {
+				return merr.WrapErrParameterInvalidMsg("the data type of primary key should be Int64, VarChar, or UUID")
 			}
 
 			// varchar field do not support autoID
@@ -1040,11 +1053,33 @@ func parsePrimaryFieldData2IDs(fieldData *schemapb.FieldData) (*schemapb.IDs, er
 				IntId: scalarField.GetLongData(),
 			}
 		case *schemapb.ScalarField_StringData:
-			primaryData.IdField = &schemapb.IDs_StrId{
-				StrId: scalarField.GetStringData(),
+			if fieldData.GetType() == schemapb.DataType_UUID {
+				raw := make([][]byte, 0, len(scalarField.GetStringData().GetData()))
+				for _, s := range scalarField.GetStringData().GetData() {
+					u, err := typeutil.ParseUUID(s)
+					if err != nil {
+						return nil, err
+					}
+					raw = append(raw, u[:])
+				}
+				primaryData.IdField = &schemapb.IDs_UuidId{
+					UuidId: &schemapb.UUIDArray{
+						Data: raw,
+					},
+				}
+			} else {
+				primaryData.IdField = &schemapb.IDs_StrId{
+					StrId: scalarField.GetStringData(),
+				}
+			}
+		case *schemapb.ScalarField_BytesData:
+			primaryData.IdField = &schemapb.IDs_UuidId{
+				UuidId: &schemapb.UUIDArray{
+					Data: scalarField.GetBytesData().GetData(),
+				},
 			}
 		default:
-			return nil, merr.WrapErrParameterInvalidMsg("currently only support DataType Int64 or VarChar as PrimaryField")
+			return nil, merr.WrapErrParameterInvalidMsg("currently only support DataType Int64, VarChar, or UUID as PrimaryField")
 		}
 	default:
 		return nil, merr.WrapErrParameterInvalidMsg("currently not support vector field as PrimaryField")
@@ -1098,6 +1133,20 @@ func CheckDuplicatePkExist(primaryFieldSchema *schemapb.FieldSchema, fieldsData 
 		case *schemapb.ScalarField_StringData:
 			strIDs := scalarField.GetStringData().GetData()
 			return hasDuplicates(strIDs), nil
+		case *schemapb.ScalarField_BytesData:
+			bytesIDs := scalarField.GetBytesData().GetData()
+			seen := make(map[[16]byte]struct{}, len(bytesIDs))
+			for _, b := range bytesIDs {
+				if len(b) == 16 {
+					var u [16]byte
+					copy(u[:], b)
+					if _, exists := seen[u]; exists {
+						return true, nil
+					}
+					seen[u] = struct{}{}
+				}
+			}
+			return false, nil
 		default:
 			return false, merr.WrapErrParameterInvalidMsg("unsupported primary key type")
 		}
@@ -1576,6 +1625,21 @@ func recallCal[T string | int64](results []T, gts []T) float32 {
 	return float32(hit) / float32(total)
 }
 
+func recallCalBytes(results [][]byte, gts [][]byte) float32 {
+	hit := 0
+	total := 0
+	for _, r := range results {
+		total++
+		for _, gt := range gts {
+			if bytes.Equal(r, gt) {
+				hit++
+				break
+			}
+		}
+	}
+	return float32(hit) / float32(total)
+}
+
 func computeRecall(results *schemapb.SearchResultData, gts *schemapb.SearchResultData) error {
 	if results.GetNumQueries() != gts.GetNumQueries() {
 		return merr.WrapErrParameterInvalidMsg("num of queries is inconsistent between search results(%d) and ground truth(%d)", results.GetNumQueries(), gts.GetNumQueries())
@@ -1607,6 +1671,8 @@ func computeRecall(results *schemapb.SearchResultData, gts *schemapb.SearchResul
 			return nil
 		case *schemapb.IDs_StrId:
 			return merr.WrapErrParameterInvalidMsg("pk type is inconsistent between search results(int64) and ground truth(string)")
+		case *schemapb.IDs_UuidId:
+			return merr.WrapErrParameterInvalidMsg("pk type is inconsistent between search results(int64) and ground truth(uuid)")
 		default:
 			return merr.WrapErrParameterInvalidMsg("unsupported pk type")
 		}
@@ -1629,6 +1695,32 @@ func computeRecall(results *schemapb.SearchResultData, gts *schemapb.SearchResul
 			return nil
 		case *schemapb.IDs_IntId:
 			return merr.WrapErrParameterInvalidMsg("pk type is inconsistent between search results(string) and ground truth(int64)")
+		case *schemapb.IDs_UuidId:
+			return merr.WrapErrParameterInvalidMsg("pk type is inconsistent between search results(string) and ground truth(uuid)")
+		default:
+			return merr.WrapErrParameterInvalidMsg("unsupported pk type")
+		}
+
+	case *schemapb.IDs_UuidId:
+		switch gts.GetIds().GetIdField().(type) {
+		case *schemapb.IDs_UuidId:
+			currentResultIndex := int64(0)
+			currentGTIndex := int64(0)
+			recalls := make([]float32, 0, results.GetNumQueries())
+			for i := 0; i < int(results.GetNumQueries()); i++ {
+				currentResultTopk := results.GetTopks()[i]
+				currentGTTopk := gts.GetTopks()[i]
+				recalls = append(recalls, recallCalBytes(results.GetIds().GetUuidId().GetData()[currentResultIndex:currentResultIndex+currentResultTopk],
+					gts.GetIds().GetUuidId().GetData()[currentGTIndex:currentGTIndex+currentGTTopk]))
+				currentResultIndex += currentResultTopk
+				currentGTIndex += currentGTTopk
+			}
+			results.Recalls = recalls
+			return nil
+		case *schemapb.IDs_IntId:
+			return merr.WrapErrParameterInvalidMsg("pk type is inconsistent between search results(uuid) and ground truth(int64)")
+		case *schemapb.IDs_StrId:
+			return merr.WrapErrParameterInvalidMsg("pk type is inconsistent between search results(uuid) and ground truth(string)")
 		default:
 			return merr.WrapErrParameterInvalidMsg("unsupported pk type")
 		}
