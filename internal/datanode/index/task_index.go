@@ -294,25 +294,9 @@ func (it *indexBuildTask) Execute(ctx context.Context) error {
 		it.newIndexParams, _ = paramtable.Get().KnowhereConfig.MergeResourceParams(fieldDataSize, paramtable.BuildStage, it.newIndexParams)
 	}
 
-	storageConfig := &indexcgopb.StorageConfig{
-		Address:           it.req.GetStorageConfig().GetAddress(),
-		AccessKeyID:       it.req.GetStorageConfig().GetAccessKeyID(),
-		SecretAccessKey:   it.req.GetStorageConfig().GetSecretAccessKey(),
-		UseSSL:            it.req.GetStorageConfig().GetUseSSL(),
-		BucketName:        it.req.GetStorageConfig().GetBucketName(),
-		RootPath:          it.req.GetStorageConfig().GetRootPath(),
-		UseIAM:            it.req.GetStorageConfig().GetUseIAM(),
-		IAMEndpoint:       it.req.GetStorageConfig().GetIAMEndpoint(),
-		StorageType:       it.req.GetStorageConfig().GetStorageType(),
-		UseVirtualHost:    it.req.GetStorageConfig().GetUseVirtualHost(),
-		Region:            it.req.GetStorageConfig().GetRegion(),
-		CloudProvider:     it.req.GetStorageConfig().GetCloudProvider(),
-		RequestTimeoutMs:  it.req.GetStorageConfig().GetRequestTimeoutMs(),
-		MaxConnections:    it.req.GetStorageConfig().GetMaxConnections(),
-		SslCACert:         it.req.GetStorageConfig().GetSslCACert(),
-		GcpCredentialJSON: it.req.GetStorageConfig().GetGcpCredentialJSON(),
-		SslTlsMinVersion:  it.req.GetStorageConfig().GetSslTlsMinVersion(),
-		UseCrc32CChecksum: it.req.GetStorageConfig().GetUseCrc32CChecksum(),
+	storageConfig, err := util.ParseStorageConfig(it.req.GetStorageConfig())
+	if err != nil {
+		return err
 	}
 
 	optFields := make([]*indexcgopb.OptionalFieldInfo, 0, len(it.req.GetOptionalScalarFields()))
@@ -369,7 +353,6 @@ func (it *indexBuildTask) Execute(ctx context.Context) error {
 		buildIndexParams.StoragePluginContext = it.pluginContext
 	}
 
-	var err error
 	it.index, err = indexcgowrapper.CreateIndex(ctx, buildIndexParams)
 	if err != nil {
 		if it.index != nil && it.index.CleanLocalData() != nil {

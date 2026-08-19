@@ -283,6 +283,15 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
     milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
         .ApplyArrowReaderConfig(*properties_map);
 
+    milvus_storage::api::SetValue(
+        *properties_map,
+        PROPERTY_FS_IOPS_INITIAL_RATE,
+        std::to_string(c_storage_config.iops_initial_rate).c_str());
+    milvus_storage::api::SetValue(
+        *properties_map,
+        PROPERTY_FS_IOPS_MAX_RATE,
+        std::to_string(c_storage_config.iops_max_rate).c_str());
+
     return properties_map;
 }
 
@@ -541,6 +550,20 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
         }
     }
 
+    const auto inherit_iops_property = [&](const char* source_key,
+                                           const char* target_suffix,
+                                           uint32_t fallback) {
+        auto value = PropertyValueAsString(properties, source_key);
+        properties[extfs_prefix + target_suffix] =
+            value.value_or(std::to_string(fallback));
+    };
+    inherit_iops_property(PROPERTY_FS_IOPS_INITIAL_RATE,
+                          "iops_initial_rate",
+                          milvus::storage::DEFAULT_STORAGE_IOPS_INITIAL_RATE);
+    inherit_iops_property(PROPERTY_FS_IOPS_MAX_RATE,
+                          "iops_max_rate",
+                          milvus::storage::DEFAULT_STORAGE_IOPS_MAX_RATE);
+
     // Layer 0b: inherit process-level fs.* tuning. Position relative to the
     // later layers is arbitrary — none of these keys is in
     // kAllowedExtfsSpecKeys nor derived from the URI, so no other layer
@@ -798,6 +821,16 @@ InjectExternalSpecProperties(milvus_storage::api::Properties& properties,
 
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalLocalProperies(const char* c_path) {
+    return MakeInternalLocalProperies(
+        c_path,
+        milvus::storage::DEFAULT_STORAGE_IOPS_INITIAL_RATE,
+        milvus::storage::DEFAULT_STORAGE_IOPS_MAX_RATE);
+}
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakeInternalLocalProperies(const char* c_path,
+                           uint32_t iops_initial_rate,
+                           uint32_t iops_max_rate) {
     auto properties_map = std::make_shared<milvus_storage::api::Properties>();
 
     milvus_storage::api::SetValue(
@@ -805,6 +838,13 @@ MakeInternalLocalProperies(const char* c_path) {
 
     milvus_storage::api::SetValue(
         *properties_map, PROPERTY_FS_ROOT_PATH, c_path);
+
+    milvus_storage::api::SetValue(*properties_map,
+                                  PROPERTY_FS_IOPS_INITIAL_RATE,
+                                  std::to_string(iops_initial_rate).c_str());
+    milvus_storage::api::SetValue(*properties_map,
+                                  PROPERTY_FS_IOPS_MAX_RATE,
+                                  std::to_string(iops_max_rate).c_str());
 
     return properties_map;
 }

@@ -175,9 +175,13 @@ func (suite *UtilSuite) TestCreateStorageConfig() {
 		paramtable.Get().Save(Params.CommonCfg.StorageType.Key, "local")
 		paramtable.Get().Save(Params.LocalStorageCfg.Path.Key, "/tmp/milvus-local")
 		paramtable.Get().Save(Params.MinioCfg.MaxConnections.Key, "237")
+		paramtable.Get().Save(Params.CommonCfg.StorageIopsInitialRate.Key, "3000")
+		paramtable.Get().Save(Params.CommonCfg.StorageIopsMaxRate.Key, "0")
 		defer paramtable.Get().Reset(Params.CommonCfg.StorageType.Key)
 		defer paramtable.Get().Reset(Params.LocalStorageCfg.Path.Key)
 		defer paramtable.Get().Reset(Params.MinioCfg.MaxConnections.Key)
+		defer paramtable.Get().Reset(Params.CommonCfg.StorageIopsInitialRate.Key)
+		defer paramtable.Get().Reset(Params.CommonCfg.StorageIopsMaxRate.Key)
 
 		config := createStorageConfig()
 		suite.Equal("local", config.StorageType)
@@ -185,6 +189,9 @@ func (suite *UtilSuite) TestCreateStorageConfig() {
 		// An external collection can still read from s3:// while the primary
 		// storage is local, so the connection cap must survive this branch.
 		suite.Equal(uint32(237), config.MaxConnections)
+		suite.Equal(uint32(3000), config.GetIopsInitialRate())
+		suite.NotNil(config.IopsMaxRate)
+		suite.Equal(uint32(0), config.GetIopsMaxRate())
 	})
 
 	suite.Run("remote", func() {
@@ -192,10 +199,14 @@ func (suite *UtilSuite) TestCreateStorageConfig() {
 		paramtable.Get().Save(Params.MinioCfg.SslTLSMinVersion.Key, "1.2")
 		paramtable.Get().Save(Params.MinioCfg.UseCRC32C.Key, "true")
 		paramtable.Get().Save(Params.MinioCfg.MaxConnections.Key, "237")
+		paramtable.Get().Save(Params.CommonCfg.StorageIopsInitialRate.Key, "3000")
+		paramtable.Get().Save(Params.CommonCfg.StorageIopsMaxRate.Key, "0")
 		defer paramtable.Get().Reset(Params.CommonCfg.StorageType.Key)
 		defer paramtable.Get().Reset(Params.MinioCfg.SslTLSMinVersion.Key)
 		defer paramtable.Get().Reset(Params.MinioCfg.UseCRC32C.Key)
 		defer paramtable.Get().Reset(Params.MinioCfg.MaxConnections.Key)
+		defer paramtable.Get().Reset(Params.CommonCfg.StorageIopsInitialRate.Key)
+		defer paramtable.Get().Reset(Params.CommonCfg.StorageIopsMaxRate.Key)
 
 		config := createStorageConfig()
 		suite.Equal("minio", config.StorageType)
@@ -203,6 +214,9 @@ func (suite *UtilSuite) TestCreateStorageConfig() {
 		suite.Equal("1.2", config.SslTlsMinVersion)
 		suite.True(config.UseCrc32CChecksum)
 		suite.Equal(uint32(237), config.MaxConnections)
+		suite.Equal(uint32(3000), config.GetIopsInitialRate())
+		suite.NotNil(config.IopsMaxRate)
+		suite.Equal(uint32(0), config.GetIopsMaxRate())
 	})
 }
 

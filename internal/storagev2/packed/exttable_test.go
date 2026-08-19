@@ -1594,6 +1594,8 @@ func TestMakePropertiesFromStorageConfig_LocalType(t *testing.T) {
 }
 
 func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
+	initialRate := uint32(3000)
+	maxRate := uint32(0)
 	config := &indexpb.StorageConfig{
 		Address:           "localhost:9000",
 		BucketName:        "test-bucket",
@@ -1611,12 +1613,25 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 		UseVirtualHost:    true,
 		RequestTimeoutMs:  5000,
 		MaxConnections:    237,
+		IopsInitialRate:   &initialRate,
+		IopsMaxRate:       &maxRate,
 	}
 	props, err := MakePropertiesFromStorageConfig(config, nil)
 	assert.NoError(t, err)
 	assert.NotNil(t, props)
 	defer FreeProperties(props)
 	assert.Equal(t, "237", loonPropertyString(props, PropertyFSMaxConnections))
+	assert.Equal(t, "3000", loonPropertyString(props, PropertyFSIopsInitialRate))
+	assert.Equal(t, "0", loonPropertyString(props, PropertyFSIopsMaxRate))
+}
+
+func TestMakePropertiesFromStorageConfig_MissingIopsUsesStorageDefaults(t *testing.T) {
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	props, err := MakePropertiesFromStorageConfig(config, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	assert.Equal(t, "2000", loonPropertyString(props, PropertyFSIopsInitialRate))
+	assert.Equal(t, "5000", loonPropertyString(props, PropertyFSIopsMaxRate))
 }
 
 // An unset MaxConnections must leave the key absent, not emit "0".

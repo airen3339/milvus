@@ -1570,35 +1570,39 @@ func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment,
 
 func createStorageConfig() *indexpb.StorageConfig {
 	params := paramtable.Get()
+	var config *indexpb.StorageConfig
 	if params.CommonCfg.StorageType.GetValue() == "local" {
-		return &indexpb.StorageConfig{
+		config = &indexpb.StorageConfig{
 			RootPath:    params.LocalStorageCfg.Path.GetValue(),
 			StorageType: params.CommonCfg.StorageType.GetValue(),
 			// External collections may reference an s3:// source even when the
 			// primary storage is local, so the connection cap still applies.
 			MaxConnections: uint32(params.MinioCfg.MaxConnections.GetAsInt()),
 		}
+	} else {
+		config = &indexpb.StorageConfig{
+			Address:           params.MinioCfg.Address.GetValue(),
+			AccessKeyID:       params.MinioCfg.AccessKeyID.GetValue(),
+			SecretAccessKey:   params.MinioCfg.SecretAccessKey.GetValue(),
+			UseSSL:            params.MinioCfg.UseSSL.GetAsBool(),
+			SslCACert:         params.MinioCfg.SslCACert.GetValue(),
+			BucketName:        params.MinioCfg.BucketName.GetValue(),
+			RootPath:          params.MinioCfg.RootPath.GetValue(),
+			UseIAM:            params.MinioCfg.UseIAM.GetAsBool(),
+			IAMEndpoint:       params.MinioCfg.IAMEndpoint.GetValue(),
+			StorageType:       params.CommonCfg.StorageType.GetValue(),
+			Region:            params.MinioCfg.Region.GetValue(),
+			UseVirtualHost:    params.MinioCfg.UseVirtualHost.GetAsBool(),
+			CloudProvider:     params.MinioCfg.CloudProvider.GetValue(),
+			RequestTimeoutMs:  params.MinioCfg.RequestTimeoutMs.GetAsInt64(),
+			MaxConnections:    uint32(params.MinioCfg.MaxConnections.GetAsInt()),
+			GcpCredentialJSON: params.MinioCfg.GcpCredentialJSON.GetValue(),
+			SslTlsMinVersion:  params.MinioCfg.SslTLSMinVersion.GetValue(),
+			UseCrc32CChecksum: params.MinioCfg.UseCRC32C.GetAsBool(),
+		}
 	}
-	return &indexpb.StorageConfig{
-		Address:           params.MinioCfg.Address.GetValue(),
-		AccessKeyID:       params.MinioCfg.AccessKeyID.GetValue(),
-		SecretAccessKey:   params.MinioCfg.SecretAccessKey.GetValue(),
-		UseSSL:            params.MinioCfg.UseSSL.GetAsBool(),
-		SslCACert:         params.MinioCfg.SslCACert.GetValue(),
-		BucketName:        params.MinioCfg.BucketName.GetValue(),
-		RootPath:          params.MinioCfg.RootPath.GetValue(),
-		UseIAM:            params.MinioCfg.UseIAM.GetAsBool(),
-		IAMEndpoint:       params.MinioCfg.IAMEndpoint.GetValue(),
-		StorageType:       params.CommonCfg.StorageType.GetValue(),
-		Region:            params.MinioCfg.Region.GetValue(),
-		UseVirtualHost:    params.MinioCfg.UseVirtualHost.GetAsBool(),
-		CloudProvider:     params.MinioCfg.CloudProvider.GetValue(),
-		RequestTimeoutMs:  params.MinioCfg.RequestTimeoutMs.GetAsInt64(),
-		MaxConnections:    uint32(params.MinioCfg.MaxConnections.GetAsInt()),
-		GcpCredentialJSON: params.MinioCfg.GcpCredentialJSON.GetValue(),
-		SslTlsMinVersion:  params.MinioCfg.SslTLSMinVersion.GetValue(),
-		UseCrc32CChecksum: params.MinioCfg.UseCRC32C.GetAsBool(),
-	}
+	storagecommon.SetStorageIopsConfig(config, params)
+	return config
 }
 
 func (loader *segmentLoader) patchEntryNumber(ctx context.Context, segment *LocalSegment, loadInfo *querypb.SegmentLoadInfo) error {

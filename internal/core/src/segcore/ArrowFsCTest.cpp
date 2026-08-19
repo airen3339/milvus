@@ -60,16 +60,12 @@ TEST(StorageStatus, ConvertsToCStatusWithoutLosingClassification) {
 }
 
 TEST(ArrowFileSystem, InitAndClean) {
-    CStorageConfig config = {};
-    config.root_path = TestLocalPath.c_str();
-    config.storage_type = "local";
-
-    CStatus status = InitArrowFileSystem(config);
+    CStatus status = InitLocalArrowFileSystem(TestLocalPath.c_str());
     EXPECT_EQ(status.error_code, 0);
 
     CleanArrowFileSystem();
 
     // Reinitialize so subsequent tests can use it
-    status = InitArrowFileSystem(config);
+    status = InitLocalArrowFileSystem(TestLocalPath.c_str());
     EXPECT_EQ(status.error_code, 0);
 }

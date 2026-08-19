@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -443,4 +444,20 @@ func (suite *AnalyzeTaskSuite) TestMaxConnectionsReachesAnalyze() {
 
 func TestAnalyzeTaskSuite(t *testing.T) {
 	suite.Run(t, new(AnalyzeTaskSuite))
+}
+
+func TestBuildAnalyzeInfoPreservesIopsPresence(t *testing.T) {
+	initialRate := uint32(3000)
+	maxRate := uint32(0)
+	info := buildAnalyzeInfo(&workerpb.AnalyzeRequest{
+		StorageConfig: &indexpb.StorageConfig{
+			IopsInitialRate: &initialRate,
+			IopsMaxRate:     &maxRate,
+		},
+	})
+
+	assert.NotNil(t, info.GetStorageConfig().IopsInitialRate)
+	assert.NotNil(t, info.GetStorageConfig().IopsMaxRate)
+	assert.Equal(t, initialRate, info.GetStorageConfig().GetIopsInitialRate())
+	assert.Equal(t, uint32(0), info.GetStorageConfig().GetIopsMaxRate())
 }

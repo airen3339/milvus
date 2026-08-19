@@ -42,3 +42,19 @@ func TestGetSegmentInsertFilesFallsBackToLogID(t *testing.T) {
 
 	assert.Equal(t, "file/insert_log/10/20/30/1/40", got.GetFieldInsertFiles()[0].GetFilePaths()[0])
 }
+
+func TestParseStorageConfigPreservesIopsPresence(t *testing.T) {
+	initialRate := uint32(3000)
+	maxRate := uint32(0)
+
+	got, err := ParseStorageConfig(&indexpb.StorageConfig{
+		IopsInitialRate: &initialRate,
+		IopsMaxRate:     &maxRate,
+	})
+
+	assert.NoError(t, err)
+	assert.NotNil(t, got.IopsInitialRate)
+	assert.NotNil(t, got.IopsMaxRate)
+	assert.Equal(t, initialRate, got.GetIopsInitialRate())
+	assert.Equal(t, uint32(0), got.GetIopsMaxRate())
+}

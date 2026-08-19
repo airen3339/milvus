@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -191,7 +192,7 @@ func (gc *garbageCollector) recycleUnusedLOBFiles(ctx context.Context) {
 func (gc *garbageCollector) getStorageConfig() *indexpb.StorageConfig {
 	params := paramtable.Get()
 
-	return &indexpb.StorageConfig{
+	config := &indexpb.StorageConfig{
 		Address:           params.MinioCfg.Address.GetValue(),
 		AccessKeyID:       params.MinioCfg.AccessKeyID.GetValue(),
 		SecretAccessKey:   params.MinioCfg.SecretAccessKey.GetValue(),
@@ -209,6 +210,8 @@ func (gc *garbageCollector) getStorageConfig() *indexpb.StorageConfig {
 		MaxConnections:    uint32(params.MinioCfg.MaxConnections.GetAsInt()),
 		GcpCredentialJSON: params.MinioCfg.GcpCredentialJSON.GetValue(),
 	}
+	storagecommon.SetStorageIopsConfig(config, params)
+	return config
 }
 
 // collectUsedLOBFiles collects all LOB file paths that are referenced by active segments

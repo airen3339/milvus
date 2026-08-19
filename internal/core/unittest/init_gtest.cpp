@@ -103,10 +103,7 @@ main(int argc, char** argv) {
         get_default_local_storage_config());
     milvus::storage::MmapManager::GetInstance().Init(get_default_mmap_config());
 
-    CStorageConfig arrow_fs_config = {};
-    arrow_fs_config.root_path = TestLocalPath.c_str();
-    arrow_fs_config.storage_type = "local";
-    auto c_status = InitArrowFileSystem(arrow_fs_config);
+    auto c_status = InitLocalArrowFileSystem(TestLocalPath.c_str());
     if (c_status.error_code != 0) {
         throw std::runtime_error("Failed to init arrow filesystem");
     }

@@ -114,6 +114,10 @@ func buildAnalyzeInfo(req *workerpb.AnalyzeRequest) *clusteringpb.AnalyzeInfo {
 		SslTlsMinVersion:  req.GetStorageConfig().GetSslTlsMinVersion(),
 		UseCrc32CChecksum: req.GetStorageConfig().GetUseCrc32CChecksum(),
 	}
+	if config := req.GetStorageConfig(); config != nil {
+		storageConfig.IopsInitialRate = config.IopsInitialRate
+		storageConfig.IopsMaxRate = config.IopsMaxRate
+	}
 
 	n := len(req.GetSegmentStats())
 	numRowsMap := make(map[int64]int64, n)
