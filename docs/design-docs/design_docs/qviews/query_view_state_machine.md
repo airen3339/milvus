@@ -15,10 +15,23 @@ Coord is the leader of the global state machine. It generates QueryViews, drives
 
 Persisted states: **Preparing**, **Up**, **Down**, **Unrecoverable** (write-ahead), **Dropped** (deletion).
 
+Each state-machine instance is derived from one Collection-scoped DataVersion.
+The QueryView manager must own the corresponding `DataViewRef` from Preparing
+through Ready, Up, Down, Unrecoverable, and Dropping, and release it only after
+Dropped destroys the instance. On recovery, persisted QueryViews must reacquire
+their DataVersions before DataView snapshot GC is enabled.
+
+L0 compaction is a same-DataVersion metadata refresh: it replaces only the
+latest DataView's Manifest versions and delete frontier, without creating a new
+QueryView state-machine instance. QueryView integration must propagate that
+refresh separately and replace its retained Ref when it adopts the refreshed
+snapshot. This ownership and refresh wiring is not implemented by the current
+DataView-only PR.
+
 ### 1.1 Preparing
 
 **Entry Conditions:**
-- Balancer generates a new view (triggers: DataView version change, balance request, QN online/offline, previous view becomes Unrecoverable, load config change such as LoadPartition/ReleasePartition).
+- Balancer generates a new view (triggers: DataView membership-version change, balance request, QN online/offline, previous view becomes Unrecoverable, load config change such as LoadPartition/ReleasePartition). An L0 same-version refresh updates the existing QueryView instead of creating a new state-machine instance.
 - Recovery: loaded from ETCD in Preparing state.
 
 **Automatic Behavior:**
@@ -231,14 +244,15 @@ multiple Up recovery records may coexist.
 **Automatic Behavior:**
 1. Check replica information.
 2. Transition growing segments to queryable state.
-3. Check whether the local Flusher's data_version > the view's data_version.
+3. Check whether retained growing data can satisfy the QueryView's composite
+   DataVersion, using the per-Segment Flush `streaming_version` handoff metadata.
 
 **Transitions:**
 
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
 | Ready | Resource preparation succeeded | Report Ready to Coord |
-| Unrecoverable | **TODO:** data_version expired (growing segments already flushed and released) | Report Unrecoverable to Coord after the failure callback is wired |
+| Unrecoverable | **TODO:** required growing data expired because a flushed Segment was released before the view's streaming-version watermark allowed it | Report Unrecoverable to Coord after the failure callback is wired |
 | Dropped | Received Dropped push from Coord (Coord aborted this view) | Release any prepared resources |
 
 **Possible Coord States (and this node's reaction):**
@@ -343,8 +357,9 @@ Coord and QueryNode never enter this state. For Coord-visible reporting, UpRecov
 ### 2.6 Unrecoverable (TODO: Production Failure Wiring)
 
 **Entry Conditions:**
-- **TODO:** data_version check failed during Preparing (growing segments already
-  flushed to sealed and released).
+- **TODO:** required growing data check failed during Preparing because a
+  flushed Segment was released before the view's streaming-version watermark
+  allowed it.
 - **TODO:** local resource failure during UpRecovering (e.g., OOM while
   replaying WAL to recover growing segments).
 
@@ -390,9 +405,17 @@ QueryNode is fully stateless with no persistence and no recovery process. It doe
 - Received Preparing sync signal from Coord via SyncQueryView.
 
 **Automatic Behavior:**
-1. Asynchronously load segments from object storage.
-2. Subscribe to the pure delete stream from SN.
-3. Mark each segment as ready progressively; report the latest accumulated
+1. Resolve each Segment's loading metadata from the DataView Manifest version:
+   - Version `0`: Coord keeps watching Coordinator SegmentMeta, resolves the
+     complete current SegmentInfo, and freezes it into this QueryView/load
+     operation before dispatch.
+   - Positive version: QueryNode constructs the canonical StorageV3 Manifest
+     object path from Collection/Partition/Segment IDs plus the version and
+     derives all loading metadata directly from that Manifest; no Coordinator
+     SegmentMeta watch is required for this Segment.
+2. Asynchronously load segments from object storage.
+3. Subscribe to the pure delete stream from SN.
+4. Mark each segment as ready progressively; report the latest accumulated
    ready subset to Coord via `ready_segment_ids` in responses.
 
 **Transitions:**

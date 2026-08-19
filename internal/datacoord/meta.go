@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -95,8 +96,9 @@ type meta struct {
 
 	collections *typeutil.ConcurrentMap[UniqueID, *collectionInfo] // collection id to collection info
 
-	segMu    lock.RWMutex
-	segments *SegmentsInfo // segment id to segment info
+	segMu           lock.RWMutex
+	segments        *SegmentsInfo // segment id to segment info
+	dataViewManager DataViewManager
 
 	channelCPs   *channelCPs // vChannel -> channel checkpoint/see position
 	chunkManager storage.ChunkManager
@@ -2226,6 +2228,31 @@ func (m *meta) SelectSegments(ctx context.Context, filters ...SegmentFilter) []*
 	return m.segments.GetSegmentsBySelector(filters...)
 }
 
+func (m *meta) GetCollectionIDsByPartition(ctx context.Context, partitionIDs []int64) []int64 {
+	partitions := make(map[int64]struct{}, len(partitionIDs))
+	for _, partitionID := range partitionIDs {
+		partitions[partitionID] = struct{}{}
+	}
+	collections := make(map[int64]struct{})
+	for _, collection := range m.GetCollections() {
+		for _, partitionID := range collection.Partitions {
+			if _, ok := partitions[partitionID]; ok {
+				collections[collection.ID] = struct{}{}
+				break
+			}
+		}
+	}
+	for _, segment := range m.SelectSegments(ctx, SegmentFilterFunc(func(segment *SegmentInfo) bool {
+		_, ok := partitions[segment.GetPartitionID()]
+		return ok && segment.GetCollectionID() != 0
+	})) {
+		collections[segment.GetCollectionID()] = struct{}{}
+	}
+	collectionIDs := lo.Keys(collections)
+	sort.Slice(collectionIDs, func(i, j int) bool { return collectionIDs[i] < collectionIDs[j] })
+	return collectionIDs
+}
+
 func (m *meta) GetRealSegmentsForChannel(channel string) []*SegmentInfo {
 	m.segMu.RLock()
 	defer m.segMu.RUnlock()
@@ -2750,19 +2777,70 @@ func (m *meta) ValidateSegmentStateBeforeCompleteCompactionMutation(t *datapb.Co
 }
 
 func (m *meta) CompleteCompactionMutation(ctx context.Context, t *datapb.CompactionTask, result *datapb.CompactionPlanResult) ([]*SegmentInfo, *segMetricMutation, error) {
+	var (
+		newSegments    []*SegmentInfo
+		metricMutation *segMetricMutation
+		err            error
+	)
 	m.segMu.Lock()
-	defer m.segMu.Unlock()
 	switch t.GetType() {
 	case datapb.CompactionType_MixCompaction:
-		return m.completeMixCompactionMutation(t, result)
+		newSegments, metricMutation, err = m.completeMixCompactionMutation(t, result)
 	case datapb.CompactionType_ClusteringCompaction:
-		return m.completeClusterCompactionMutation(t, result)
+		newSegments, metricMutation, err = m.completeClusterCompactionMutation(t, result)
 	case datapb.CompactionType_SortCompaction:
-		return m.completeSortCompactionMutation(t, result)
+		newSegments, metricMutation, err = m.completeSortCompactionMutation(t, result)
 	case datapb.CompactionType_BumpSchemaVersionCompaction:
-		return m.completeBumpSchemaVersionCompactionMutation(t, result)
+		newSegments, metricMutation, err = m.completeBumpSchemaVersionCompactionMutation(t, result)
+	default:
+		err = merr.WrapErrIllegalCompactionPlan("illegal compaction type")
 	}
-	return nil, nil, merr.WrapErrIllegalCompactionPlan("illegal compaction type")
+	if err == nil && m.shouldPublishDataViewAfterCompactionLocked(t) {
+		m.publishDataViewAfterCompaction(ctx, t, newSegments)
+	}
+	m.segMu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	return newSegments, metricMutation, nil
+}
+
+func (m *meta) shouldPublishDataViewAfterCompactionLocked(task *datapb.CompactionTask) bool {
+	if m.dataViewManager == nil || task.GetType() == datapb.CompactionType_ClusteringCompaction {
+		return false
+	}
+	for _, segmentID := range task.GetInputSegments() {
+		segment := m.segments.GetSegment(segmentID)
+		if segment == nil || segment.GetIsImporting() || segment.GetIsInvisible() {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *meta) publishDataViewAfterCompaction(ctx context.Context, task *datapb.CompactionTask, compactTo []*SegmentInfo) {
+	if m.dataViewManager == nil {
+		return
+	}
+	loadable := lo.FilterMap(compactTo, func(segment *SegmentInfo, _ int) (dataview.LoadableSegment, bool) {
+		return dataview.LoadableSegment{
+			SegmentID:   segment.GetID(),
+			VChannel:    segment.GetInsertChannel(),
+			PartitionID: segment.GetPartitionID(),
+		}, isSegmentHealthy(segment) && !segment.GetIsInvisible()
+	})
+	if _, err := m.dataViewManager.OnCompact(ctx, CompactDataViewEvent{
+		CollectionID: task.GetCollectionID(),
+		CompactFrom:  task.GetInputSegments(),
+		CompactTo:    loadable,
+	}); err != nil {
+		mlog.Warn(ctx, "failed to publish DataView after compaction",
+			mlog.Int64("planID", task.GetPlanID()),
+			mlog.FieldCollectionID(task.GetCollectionID()),
+			mlog.Int64s("compactFrom", task.GetInputSegments()),
+			mlog.Int64s("compactTo", lo.Map(loadable, func(segment dataview.LoadableSegment, _ int) int64 { return segment.SegmentID })),
+			mlog.Err(err))
+	}
 }
 
 // buildSegment utility function for compose datapb.SegmentInfo struct with provided info
