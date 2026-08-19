@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -466,14 +467,24 @@ func buildL0V3DeltaLogEntries(segmentID int64, deltalogs []*datapb.FieldBinlog) 
 }
 
 func (t *l0CompactionTask) saveSegmentMeta(outputSegs []*datapb.CompactionSegment) error {
+	ctx := t.context()
 	var operators []UpdateOperator
-	storageConfig := compaction.CreateStorageConfig()
 	for _, seg := range outputSegs {
 		if len(seg.GetDeltalogs()) > 0 {
+			// The manifest transaction must run outside UpdateSegmentsInfo: that
+			// method holds segMu, whereas CommitSegmentManifest only holds the
+			// per-segment lock while it performs object-storage I/O.
+			current := t.meta.GetSegment(ctx, seg.GetSegmentID())
+			if current != nil && current.GetStorageVersion() == storage.StorageV3 && current.GetManifestPath() != "" {
+				if err := t.commitL0V3Deltalogs(ctx, seg.GetSegmentID(), seg.GetDeltalogs()); err != nil {
+					return err
+				}
+				continue
+			}
 			operators = append(operators, AddL0DeltalogsAndUpdateManifestOperator(
 				seg.GetSegmentID(),
 				seg.GetDeltalogs(),
-				storageConfig,
+				compaction.CreateStorageConfig(),
 				t.committedV3Manifests,
 			))
 		}
@@ -487,7 +498,74 @@ func (t *l0CompactionTask) saveSegmentMeta(outputSegs []*datapb.CompactionSegmen
 		mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
 	)
 
-	return t.meta.UpdateSegmentsInfo(context.TODO(), operators...)
+	return t.meta.UpdateSegmentsInfo(ctx, operators...)
+}
+
+func (t *l0CompactionTask) commitL0V3Deltalogs(ctx context.Context, segmentID int64, deltalogs []*datapb.FieldBinlog) error {
+	current := t.meta.GetSegment(ctx, segmentID)
+	if current == nil {
+		return merr.WrapErrSegmentNotFound(segmentID)
+	}
+	if current.GetStorageVersion() != storage.StorageV3 || current.GetManifestPath() == "" {
+		return merr.WrapErrServiceInternalMsg("L0 StorageV3 manifest commit requires a published manifest, segmentID=%d", segmentID)
+	}
+
+	// Drop deltalogs already registered on the segment before building the
+	// manifest transaction. The same L0 output reaches saveSegmentMeta twice
+	// whenever it re-runs (a failed catalog write, or a failed meta_saved
+	// task-state write after the catalog write succeeded). Unlike the catalog
+	// half, packed manifest commits append delta-log entries without any
+	// deduplication, so a blind re-commit would leave duplicate entries in the
+	// manifest and bump a fresh revision on every retry. Filtering by
+	// (fieldID, logID) makes the manifest re-commit idempotent, mirroring the
+	// catalog dedup in addDeltalogsToSegment; a full duplicate short-circuits
+	// before any object-storage I/O.
+	deltalogs = filterDuplicateFieldBinlogs(current.GetDeltalogs(), deltalogs)
+	if len(deltalogs) == 0 {
+		return nil
+	}
+
+	entries, err := buildL0V3DeltaLogEntries(segmentID, deltalogs)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	manifestMeta, ok := t.meta.(interface {
+		CommitSegmentManifest(context.Context, SegmentManifestCommit) error
+	})
+	if !ok {
+		return merr.WrapErrServiceInternalMsg("L0 StorageV3 manifest commit requires DataCoord meta implementation")
+	}
+	if err := manifestMeta.CommitSegmentManifest(ctx, SegmentManifestCommit{
+		SegmentID:        segmentID,
+		ExpectedManifest: current.GetManifestPath(),
+		StorageConfig:    compaction.CreateStorageConfig(),
+		Mutation: ManifestMutation{
+			Type:    ManifestMutationCommitUpdates,
+			Updates: &packed.ManifestUpdates{DeltaLogs: entries},
+		},
+		CatalogMutation: SegmentCatalogMutation{
+			// Keep the catalog half of L0 exactly on the established mutation
+			// path so merging, stats accumulation, and retry deduplication are
+			// shared with the legacy implementation.
+			Operators: []UpdateOperator{AddL0DeltalogsOperator(segmentID, deltalogs)},
+		},
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (t *l0CompactionTask) context() context.Context {
+	if meta, ok := t.meta.(*meta); ok && meta.ctx != nil {
+		return meta.ctx
+	}
+	// Unit-test CompactionMeta implementations do not own the DataCoord
+	// lifecycle context. Production tasks always take the meta context above.
+	return context.Background()
 }
 
 func (t *l0CompactionTask) GetSlotUsage() int64 {

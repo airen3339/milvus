@@ -20,23 +20,109 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestL0CompactionTaskSuite(t *testing.T) {
 	suite.Run(t, new(L0CompactionTaskSuite))
+}
+
+func TestL0CompactionCommitsDeltalogsToV3Manifest(t *testing.T) {
+	basePath := "/tmp/milvus/insert_log/1/10/200"
+	oldManifest := packed.MarshalManifestPath(basePath, 7)
+	newManifest := packed.MarshalManifestPath(basePath, 8)
+	meta, err := newMemoryMeta(t)
+	require.NoError(t, err)
+	require.NoError(t, meta.AddSegment(context.Background(), NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             200,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   oldManifest,
+	})))
+
+	deltaPath := basePath + "/_delta/9001"
+	deltalogs := []*datapb.FieldBinlog{{
+		Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: deltaPath, EntriesNum: 3, MemorySize: 128}},
+	}}
+	commit := mockey.Mock(packed.CommitManifestUpdates).To(
+		func(base string, version int64, _ *indexpb.StorageConfig, updates *packed.ManifestUpdates) (string, error) {
+			require.Equal(t, basePath, base)
+			require.EqualValues(t, 7, version)
+			require.Equal(t, []packed.DeltaLogEntry{{Path: deltaPath, NumEntries: 3}}, updates.DeltaLogs)
+			return newManifest, nil
+		},
+	).Build()
+	defer commit.UnPatch()
+
+	task := &l0CompactionTask{meta: meta, committedV3Manifests: make(map[int64]string)}
+	require.NoError(t, task.commitL0V3Deltalogs(context.Background(), 200, deltalogs))
+
+	updated := meta.GetSegment(context.Background(), 200)
+	require.Equal(t, newManifest, updated.GetManifestPath())
+	require.EqualValues(t, 3, updated.GetStats().GetDeleteNumRows())
+	require.Empty(t, updated.GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
+}
+
+func TestL0CompactionV3ManifestCommitIsIdempotentOnRetry(t *testing.T) {
+	basePath := "/tmp/milvus/insert_log/1/10/201"
+	oldManifest := packed.MarshalManifestPath(basePath, 7)
+	newManifest := packed.MarshalManifestPath(basePath, 8)
+	meta, err := newMemoryMeta(t)
+	require.NoError(t, err)
+	require.NoError(t, meta.AddSegment(context.Background(), NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             201,
+		State:          commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   oldManifest,
+	})))
+
+	deltaPath := basePath + "/_delta/9001"
+	// Each attempt receives a fresh result, as a re-query of the worker would.
+	freshDeltalogs := func() []*datapb.FieldBinlog {
+		return []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: deltaPath, EntriesNum: 3, MemorySize: 128}},
+		}}
+	}
+
+	var commitCount int
+	commit := mockey.Mock(packed.CommitManifestUpdates).To(
+		func(_ string, _ int64, _ *indexpb.StorageConfig, _ *packed.ManifestUpdates) (string, error) {
+			commitCount++
+			return newManifest, nil
+		},
+	).Build()
+	defer commit.UnPatch()
+
+	task := &l0CompactionTask{meta: meta}
+	// First attempt publishes the manifest and records the deltalog on the segment.
+	require.NoError(t, task.commitL0V3Deltalogs(context.Background(), 201, freshDeltalogs()))
+	// A retry (saveSegmentMeta re-run after a failed meta_saved/etcd write) with
+	// the same output must not append the deltalog to the manifest a second time.
+	require.NoError(t, task.commitL0V3Deltalogs(context.Background(), 201, freshDeltalogs()))
+
+	require.Equal(t, 1, commitCount, "manifest must be committed exactly once across retries")
+	updated := meta.GetSegment(context.Background(), 201)
+	require.Equal(t, newManifest, updated.GetManifestPath())
+	require.EqualValues(t, 3, updated.GetStats().GetDeleteNumRows(), "delete count must not double on retry")
+	require.Len(t, updated.GetDeltalogs(), 1)
+	require.Len(t, updated.GetDeltalogs()[0].GetBinlogs(), 1)
 }
 
 type L0CompactionTaskSuite struct {
@@ -66,6 +152,9 @@ func (s *L0CompactionTaskSuite) TestSaveSegmentMetaUsesAtomicDeltalogOperator() 
 			Binlogs: []*datapb.Binlog{{LogID: 9001, LogPath: actualDeltaPath, EntriesNum: 3}},
 		}},
 	}}
+	// A legacy/non-manifest destination continues through the compatibility
+	// operator. StorageV3 destinations are committed by meta directly.
+	s.mockMeta.EXPECT().GetSegment(mock.Anything, int64(200)).Return(nil).Once()
 
 	s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, operators ...UpdateOperator) error {
