@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
@@ -155,4 +156,33 @@ func TestExtraInfoInjectsClientRequestID(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, []string{id}, md.Get(ClientRequestIDKey))
 	})
+}
+
+func TestMetadataStreamInterceptorInjectsRequestMetadata(t *testing.T) {
+	c := &Client{
+		currentDB:  "default",
+		identifier: "42",
+		metadataHeaders: map[string]string{
+			authorizationHeader: "root-token",
+		},
+	}
+	wantRequestID := "4bf92f3577b34da6a3ce929d0e0e4736"
+	ctx := WithClientRequestID(context.Background(), wantRequestID)
+
+	var gotMD metadata.MD
+	interceptor := c.MetadataStreamInterceptor()
+	_, err := interceptor(ctx, &grpc.StreamDesc{}, nil, "/milvus.proto.milvus.MilvusService/CreateReplicateStream",
+		func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			md, ok := metadata.FromOutgoingContext(ctx)
+			require.True(t, ok)
+			gotMD = md
+			return nil, nil
+		})
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"root-token"}, gotMD.Get(authorizationHeader))
+	assert.Equal(t, []string{"default"}, gotMD.Get(databaseHeader))
+	assert.Equal(t, []string{"42"}, gotMD.Get(identifierHeader))
+	assert.Equal(t, []string{wantRequestID}, gotMD.Get(ClientRequestIDKey))
+	assert.Len(t, gotMD.Get(ClientRequestMsecKey), 1)
 }
