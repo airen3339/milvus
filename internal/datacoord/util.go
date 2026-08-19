@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -405,6 +406,7 @@ func createStorageConfig() *indexpb.StorageConfig {
 		}
 	}
 
+	storagecommon.SetStorageIopsConfig(storageConfig, Params)
 	return storageConfig
 }
 

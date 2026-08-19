@@ -17,6 +17,7 @@
 #pragma once
 
 #include "milvus-storage/filesystem/fs.h"
+#include "storage/Types.h"
 
 namespace milvus::storage {
 
@@ -47,6 +48,8 @@ class StorageV2FSCache {
         uint32_t max_connections = 100;
         std::string tls_min_version = "";
         bool use_crc32c_checksum = false;
+        uint32_t iops_initial_rate = DEFAULT_STORAGE_IOPS_INITIAL_RATE;
+        uint32_t iops_max_rate = DEFAULT_STORAGE_IOPS_MAX_RATE;
     };
 
  public:

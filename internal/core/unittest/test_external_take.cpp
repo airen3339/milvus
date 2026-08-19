@@ -3050,6 +3050,36 @@ TEST(InjectExtfsInheritedFields, MaxConnectionsNotOverridableBySpec) {
               "100");
 }
 
+TEST(InjectExtfsInheritedFields, IopsPolicyInherited) {
+    milvus_storage::api::Properties props;
+    props[PROPERTY_FS_IOPS_INITIAL_RATE] = uint32_t(3000);
+    props[PROPERTY_FS_IOPS_MAX_RATE] = uint32_t(0);
+
+    ::InjectExternalSpecProperties(
+        props,
+        42,
+        "s3://s3.amazonaws.com/my-bucket/key",
+        R"({"format":"parquet","extfs":{"iops_initial_rate":"9000","iops_max_rate":"10000"}})");
+
+    EXPECT_EQ(std::get<std::string>(props.at("extfs.42.iops_initial_rate")),
+              "3000");
+    EXPECT_EQ(std::get<std::string>(props.at("extfs.42.iops_max_rate")), "0");
+}
+
+TEST(InjectExtfsInheritedFields, LocalBaselineUsesConfiguredIops) {
+    auto props = MakeInternalLocalProperies("/tmp", 3000, 0);
+    ASSERT_NE(props, nullptr);
+
+    ::InjectExternalSpecProperties(*props,
+                                   42,
+                                   "s3://s3.amazonaws.com/my-bucket/key",
+                                   R"({"format":"parquet"})");
+
+    EXPECT_EQ(std::get<std::string>(props->at("extfs.42.iops_initial_rate")),
+              "3000");
+    EXPECT_EQ(std::get<std::string>(props->at("extfs.42.iops_max_rate")), "0");
+}
+
 // Azure endpoint derivation: AWS-form URI with cp=azure + region resolves via
 // DeriveEndpoint to the sovereign-cloud bare authority. Swap relocates URI
 // host (container) into bucket_name. AzureFileSystemProducer requires

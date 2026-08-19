@@ -30,6 +30,7 @@ import "C"
 import (
 	"unsafe"
 
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -55,6 +56,7 @@ func tlsMinVersionForStorage(v string) string {
 }
 
 func GetCStorageConfig(storageConfig *indexpb.StorageConfig) C.CStorageConfig {
+	initialRate, maxRate := storagecommon.GetStorageIopsConfig(storageConfig)
 	cStorageConfig := C.CStorageConfig{
 		address:                C.CString(storageConfig.GetAddress()),
 		bucket_name:            C.CString(storageConfig.GetBucketName()),
@@ -76,6 +78,8 @@ func GetCStorageConfig(storageConfig *indexpb.StorageConfig) C.CStorageConfig {
 		max_connections:        C.uint32_t(storageConfig.GetMaxConnections()),
 		tls_min_version:        C.CString(tlsMinVersionForStorage(storageConfig.GetSslTlsMinVersion())),
 		use_crc32c_checksum:    C.bool(storageConfig.GetUseCrc32CChecksum()),
+		iops_initial_rate:      C.uint32_t(initialRate),
+		iops_max_rate:          C.uint32_t(maxRate),
 	}
 	return cStorageConfig
 }

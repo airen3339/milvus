@@ -32,7 +32,8 @@
  *   root_path, storage_type, cloud_provider, iam_endpoint, log_level,
  *   region, ssl_ca_cert, gcp_credential_json
  * - Boolean fields: use_ssl, use_iam, use_virtual_host, use_custom_part_upload
- * - Integer fields: request_timeout_ms, max_connections
+ * - Integer fields: request_timeout_ms, max_connections, iops_initial_rate,
+ *   iops_max_rate
  *
  * @param c_storage_config The storage configuration to convert
  * @return std::shared_ptr<Properties> Shared pointer to the created Properties
@@ -64,6 +65,17 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config);
  */
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalLocalProperies(const char* c_path);
+
+/**
+ * @brief Create local filesystem properties with an explicit IOPS policy.
+ *
+ * Local milvus-storage producers currently ignore the IOPS fields, while
+ * External Collection injection uses them as the process-wide storage policy.
+ */
+std::shared_ptr<milvus_storage::api::Properties>
+MakeInternalLocalProperies(const char* c_path,
+                           uint32_t iops_initial_rate,
+                           uint32_t iops_max_rate);
 
 /**
  * @brief Convert StorageConfig to C-style CStorageConfig
@@ -99,8 +111,10 @@ GetLoonManifest(
  * Emits two property families from a single external_spec JSON:
  *   - extfs.{collectionID}.* — storage-layer: credentials, endpoint, bucket,
  *     region, SSL, IAM. Three-layer model:
- *       Layer 0: zero-init bool fields (no fs.* inheritance — Milvus-internal
- *                credentials must never leak into external-table scope).
+ *       Layer 0: inherit existing fs.iops_* values when present, or use the
+ *                milvus-storage defaults, then zero-init bool fields.
+ *                Milvus-internal credentials never enter
+ *                external table scope.
  *       Layer 1: derive storage_type / use_ssl / bucket_name / address from
  *                the external_source URI (Milvus form by default).
  *       Layer 2: apply external_spec.extfs JSON with allowlist gating.
