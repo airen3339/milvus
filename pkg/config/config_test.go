@@ -353,3 +353,25 @@ func TestConfigFromRemote(t *testing.T) {
 		}, 300*time.Millisecond, 10*time.Millisecond)
 	})
 }
+
+// FormatKey is what a guard on a specific config key has to compare against.
+// Separators are stripped rather than translated, so a guard that lowercases
+// and swaps "/" for "." -- the obvious hand-rolled version -- lets the
+// underscore and separator-free spellings through to the same stored key.
+func TestFormatKeyCollapsesEverySpellingOfAKey(t *testing.T) {
+	identity := FormatKey("common.security.adminAuthEnabled")
+	assert.Equal(t, "commonsecurityadminauthenabled", identity)
+
+	for _, spelling := range []string{
+		"common.security.adminAuthEnabled",
+		"common_security_adminAuthEnabled",
+		"common/security/adminAuthEnabled",
+		"COMMON.SECURITY.ADMINAUTHENABLED",
+		"commonsecurityadminauthenabled",
+		"common.security_adminAuthEnabled",
+	} {
+		assert.Equal(t, identity, FormatKey(spelling), spelling)
+	}
+
+	assert.NotEqual(t, identity, FormatKey("common.security.authorizationEnabled"))
+}
