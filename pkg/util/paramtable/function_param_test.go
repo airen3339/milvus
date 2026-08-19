@@ -17,6 +17,7 @@
 package paramtable
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -103,4 +104,25 @@ func TestFunctionConfig(t *testing.T) {
 	assert.Equal(t, 1, cfg.GetAnalyzerRunnerConcurrency())
 
 	assert.Equal(t, 30*time.Second, cfg.ModelRequestTimeout.GetAsDurationByParse())
+}
+
+func TestFunctionConfigPyUDF(t *testing.T) {
+	params := ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	cfg := &params.FunctionCfg
+
+	assert.False(t, cfg.PyUDFEnabled.GetAsBool())
+	assert.Equal(t, 30*time.Second, cfg.PyUDFLoadTimeout.GetAsDurationByParse())
+
+	oldEnabled := cfg.PyUDFEnabled.SwapTempValue("true")
+	oldLoadTimeout := cfg.PyUDFLoadTimeout.SwapTempValue("45s")
+	defer cfg.PyUDFEnabled.SwapTempValue(oldEnabled)
+	defer cfg.PyUDFLoadTimeout.SwapTempValue(oldLoadTimeout)
+
+	assert.True(t, cfg.PyUDFEnabled.GetAsBool())
+	assert.Equal(t, 45*time.Second, cfg.PyUDFLoadTimeout.GetAsDurationByParse())
+
+	field, ok := reflect.TypeOf(functionConfig{}).FieldByName("PyUDFLoadTimeout")
+	assert.True(t, ok)
+	assert.Equal(t, "true", field.Tag.Get("refreshable"))
 }
