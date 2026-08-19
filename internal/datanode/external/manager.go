@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -31,11 +32,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+const (
+	terminalTaskRetention     = 24 * time.Hour
+	terminalTaskSweepInterval = 10 * time.Minute
+)
+
 // TaskKey uniquely identifies an external collection task.
 type TaskKey struct {
 	ClusterID string
 	TaskID    int64
 }
+
+type taskAdmission uint8
+
+const (
+	taskAdmissionSaturated taskAdmission = iota
+	taskAdmissionDuplicate
+	taskAdmissionAccepted
+)
 
 // TaskInfo stores the mutable state of an external collection task.
 type TaskInfo struct {
@@ -45,6 +59,9 @@ type TaskInfo struct {
 	CollID          int64
 	KeptSegments    []int64
 	UpdatedSegments []*datapb.SegmentInfo
+	// FinishedAt starts the bounded result-retention window. It remains zero
+	// while the task is runnable and is set on the first terminal transition.
+	FinishedAt time.Time
 }
 
 // Clone creates a deep copy so callers can freely mutate the result.
@@ -56,6 +73,7 @@ func (t *TaskInfo) Clone() *TaskInfo {
 		CollID:          t.CollID,
 		KeptSegments:    cloneSegmentIDs(t.KeptSegments),
 		UpdatedSegments: cloneSegments(t.UpdatedSegments),
+		FinishedAt:      t.FinishedAt,
 	}
 }
 
@@ -111,6 +129,9 @@ type ExternalCollectionManager struct {
 	mu    sync.RWMutex
 	tasks map[TaskKey]*TaskInfo
 	pool  *conc.Pool[any]
+	// newTaskContext is immutable after construction. Tests replace it before
+	// submitting work to verify ownership of losing duplicate attempts.
+	newTaskContext func() (context.Context, context.CancelFunc)
 	// slots mirrors the pool's capacity so SubmitTask can refuse work without
 	// blocking. pool.Submit parks the caller when every worker is busy, and the
 	// caller here is a DataCoord RPC handler: parking it past the RPC deadline
@@ -118,27 +139,99 @@ type ExternalCollectionManager struct {
 	// pool is normal operation (refreshes are long external scans), so the
 	// right answer is a retryable rejection, not a wait.
 	slots     chan struct{}
+	closeCh   chan struct{}
 	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 // NewExternalCollectionManager constructs a manager with the provided worker pool size.
 func NewExternalCollectionManager(ctx context.Context, poolSize int) *ExternalCollectionManager {
-	return &ExternalCollectionManager{
-		ctx:   ctx,
-		tasks: make(map[TaskKey]*TaskInfo),
-		pool:  conc.NewPool[any](poolSize),
-		slots: make(chan struct{}, poolSize),
+	manager := &ExternalCollectionManager{
+		ctx:     ctx,
+		tasks:   make(map[TaskKey]*TaskInfo),
+		pool:    conc.NewPool[any](poolSize),
+		slots:   make(chan struct{}, poolSize),
+		closeCh: make(chan struct{}),
+		newTaskContext: func() (context.Context, context.CancelFunc) {
+			return context.WithCancel(ctx)
+		},
 	}
+	manager.wg.Add(1)
+	go manager.sweepLoop()
+	return manager
 }
 
 // Close releases all background resources.
 func (m *ExternalCollectionManager) Close() {
 	m.closeOnce.Do(func() {
+		close(m.closeCh)
+		m.wg.Wait()
 		if m.pool != nil {
 			m.pool.Release()
 		}
 		mlog.Info(m.ctx, "external collection manager closed")
 	})
+}
+
+func isTerminalState(state indexpb.JobState) bool {
+	switch state {
+	case indexpb.JobState_JobStateFinished,
+		indexpb.JobState_JobStateFailed,
+		indexpb.JobState_JobStateRetry:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *ExternalCollectionManager) sweepLoop() {
+	defer m.wg.Done()
+	ticker := time.NewTicker(terminalTaskSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-m.closeCh:
+			return
+		case now := <-ticker.C:
+			m.sweepTerminalTasks(now)
+		}
+	}
+}
+
+// sweepTerminalTasks is the final ownership boundary for task results.  A
+// coordinator Drop is deliberately best-effort and can be lost or race ahead
+// of Create, so terminal entries must not depend on that RPC for reclamation.
+// Executing entries are never swept.
+func (m *ExternalCollectionManager) sweepTerminalTasks(now time.Time) {
+	type expiredTask struct {
+		key   TaskKey
+		state indexpb.JobState
+		age   time.Duration
+	}
+	expired := make([]expiredTask, 0)
+	m.mu.Lock()
+	for key, info := range m.tasks {
+		if !isTerminalState(info.State) || info.FinishedAt.IsZero() {
+			continue
+		}
+		age := now.Sub(info.FinishedAt)
+		if age < terminalTaskRetention {
+			continue
+		}
+		delete(m.tasks, key)
+		expired = append(expired, expiredTask{key: key, state: info.State, age: age})
+	}
+	m.mu.Unlock()
+
+	for _, task := range expired {
+		mlog.Info(m.ctx, "reclaiming uncollected terminal external collection task",
+			mlog.FieldTaskID(task.key.TaskID),
+			mlog.String("clusterID", task.key.ClusterID),
+			mlog.String("state", task.state.String()),
+			mlog.Duration("age", task.age))
+	}
 }
 
 // LoadOrStore adds a task entry if absent and returns the existing entry if present.
@@ -176,6 +269,28 @@ func (m *ExternalCollectionManager) Delete(clusterID string, taskID int64) *Task
 	return nil
 }
 
+// tryAdmitTask makes duplicate detection, capacity reservation, and ownership
+// publication one atomic state transition. A SubmitTask attempt is never
+// visible in m.tasks unless it already owns a worker slot, so a concurrent
+// duplicate cannot observe an attempt that will subsequently be rejected for
+// saturation.
+func (m *ExternalCollectionManager) tryAdmitTask(clusterID string, taskID int64, info *TaskInfo) taskAdmission {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := makeTaskKey(clusterID, taskID)
+	if _, ok := m.tasks[key]; ok {
+		return taskAdmissionDuplicate
+	}
+
+	select {
+	case m.slots <- struct{}{}:
+		m.tasks[key] = info
+		return taskAdmissionAccepted
+	default:
+		return taskAdmissionSaturated
+	}
+}
+
 // UpdateState updates only the state/failReason fields.
 func (m *ExternalCollectionManager) UpdateState(clusterID string, taskID int64, state indexpb.JobState, failReason string) {
 	m.mu.Lock()
@@ -184,11 +299,20 @@ func (m *ExternalCollectionManager) UpdateState(clusterID string, taskID int64, 
 	if info, ok := m.tasks[key]; ok {
 		info.State = state
 		info.FailReason = failReason
+		if isTerminalState(state) {
+			if info.FinishedAt.IsZero() {
+				info.FinishedAt = time.Now()
+			}
+		} else {
+			info.FinishedAt = time.Time{}
+		}
 	}
 }
 
-// UpdateResult commits the latest state plus kept/updated segments atomically.
-func (m *ExternalCollectionManager) UpdateResult(clusterID string, taskID int64,
+// updateResult commits an attempt's latest result only while it still owns the
+// task key. A late goroutine from a dropped attempt cannot overwrite a newer
+// attempt that reused the same task ID.
+func (m *ExternalCollectionManager) updateResult(clusterID string, taskID int64, owner *TaskInfo,
 	state indexpb.JobState,
 	failReason string,
 	keptSegments []int64,
@@ -197,11 +321,18 @@ func (m *ExternalCollectionManager) UpdateResult(clusterID string, taskID int64,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := makeTaskKey(clusterID, taskID)
-	if info, ok := m.tasks[key]; ok {
+	if info, ok := m.tasks[key]; ok && info == owner {
 		info.State = state
 		info.FailReason = failReason
 		info.KeptSegments = append([]int64(nil), keptSegments...)
 		info.UpdatedSegments = cloneSegments(updatedSegments)
+		if isTerminalState(state) {
+			if info.FinishedAt.IsZero() {
+				info.FinishedAt = time.Now()
+			}
+		} else {
+			info.FinishedAt = time.Time{}
+		}
 	}
 }
 
@@ -229,7 +360,7 @@ func (m *ExternalCollectionManager) SubmitTask(
 ) error {
 	taskID := req.GetTaskID()
 
-	taskCtx, cancel := context.WithCancel(m.ctx)
+	taskCtx, cancel := m.newTaskContext()
 	keptSegments := extractSegmentIDs(req.GetCurrentSegments())
 
 	info := &TaskInfo{
@@ -241,22 +372,18 @@ func (m *ExternalCollectionManager) SubmitTask(
 		UpdatedSegments: nil,
 	}
 
-	if oldInfo := m.LoadOrStore(clusterID, taskID, info); oldInfo != nil {
-		// Task already exists — this is a duplicate dispatch (e.g. from
-		// scheduler TOCTOU race between Enqueue dedup check and Push).
-		// Treat as idempotent success since the task is already running.
+	admission := m.tryAdmitTask(clusterID, taskID, info)
+	if admission == taskAdmissionDuplicate {
+		// A duplicate dispatch is idempotent: the registered owner keeps its
+		// slot, while this losing attempt releases its child context.
 		mlog.Info(m.ctx, "task already exists, treating as idempotent success",
 			mlog.FieldTaskID(taskID),
 			mlog.FieldCollectionID(req.GetCollectionID()))
+		cancel()
 		return nil
 	}
 
-	// Refuse rather than block when every worker is busy: the DataCoord side
-	// treats the error as retryable and re-dispatches with backoff.
-	select {
-	case m.slots <- struct{}{}:
-	default:
-		m.Delete(clusterID, taskID)
+	if admission == taskAdmissionSaturated {
 		cancel()
 		mlog.Warn(m.ctx, "external collection worker pool saturated, refusing task",
 			mlog.FieldTaskID(taskID),
@@ -282,7 +409,7 @@ func (m *ExternalCollectionManager) SubmitTask(
 					mlog.Any("panic", r),
 					mlog.ByteString("stack", stack))
 				reason := fmt.Sprintf("task panicked: %v", r)
-				m.UpdateResult(clusterID, taskID, indexpb.JobState_JobStateFailed, reason, info.KeptSegments, nil)
+				m.updateResult(clusterID, taskID, info, indexpb.JobState_JobStateFailed, reason, info.KeptSegments, nil)
 				// A recovered panic is a server-side failure, never caller input.
 				retErr = merr.WrapErrServiceInternalMsg("%s", reason)
 			}
@@ -294,7 +421,7 @@ func (m *ExternalCollectionManager) SubmitTask(
 		// Execute the task
 		resp, err := taskFunc(taskCtx)
 		if err != nil {
-			m.UpdateResult(clusterID, taskID, indexpb.JobState_JobStateFailed, err.Error(), info.KeptSegments, nil)
+			m.updateResult(clusterID, taskID, info, indexpb.JobState_JobStateFailed, err.Error(), info.KeptSegments, nil)
 			mlog.Warn(m.ctx, "external collection task failed",
 				mlog.FieldTaskID(taskID),
 				mlog.Err(err))
@@ -307,7 +434,7 @@ func (m *ExternalCollectionManager) SubmitTask(
 		}
 		failReason := resp.GetFailReason()
 		kept := resp.GetKeptSegments()
-		m.UpdateResult(clusterID, taskID, state, failReason, kept, resp.GetUpdatedSegments())
+		m.updateResult(clusterID, taskID, info, state, failReason, kept, resp.GetUpdatedSegments())
 		mlog.Info(m.ctx, "external collection task completed",
 			mlog.FieldTaskID(taskID))
 		return nil, nil

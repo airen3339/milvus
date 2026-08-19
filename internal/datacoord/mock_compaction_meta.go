@@ -7,7 +7,6 @@ import (
 
 	datapb "github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	internalpb "github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-
 	mock "github.com/stretchr/testify/mock"
 )
 

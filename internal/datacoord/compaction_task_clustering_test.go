@@ -653,6 +653,105 @@ func (s *ClusteringCompactionTaskSuite) TestQueryTaskOnWorker() {
 	})
 }
 
+func (s *ClusteringCompactionTaskSuite) TestQueryPersistsOutputOwnershipBeforeSegmentMutation() {
+	newTask := func(meta CompactionMeta) *clusteringCompactionTask {
+		return newClusteringCompactionTask(&datapb.CompactionTask{
+			PlanID:       1,
+			TriggerID:    2,
+			CollectionID: 3,
+			PartitionID:  4,
+			Channel:      "ch-1",
+			Type:         datapb.CompactionType_ClusteringCompaction,
+			State:        datapb.CompactionTaskState_executing,
+			NodeID:       5,
+		}, nil, meta, nil, nil, nil)
+	}
+	result := &datapb.CompactionPlanResult{
+		State: datapb.CompactionTaskState_completed,
+		Segments: []*datapb.CompactionSegment{
+			{SegmentID: 1000},
+			{SegmentID: 1001},
+		},
+	}
+	ownsOutputs := func(task *datapb.CompactionTask) bool {
+		return len(task.GetTmpSegments()) == 2 &&
+			task.GetTmpSegments()[0] == 1000 && task.GetTmpSegments()[1] == 1001
+	}
+	newMetricMutation := func() *segMetricMutation {
+		return &segMetricMutation{stateChange: make(segmentMetricStateChange)}
+	}
+
+	s.Run("ownership is durable before mutation", func() {
+		meta := NewMockCompactionMeta(s.T())
+		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryCompaction(int64(5), mock.Anything).Return(result, nil).Once()
+		meta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
+
+		events := make([]string, 0, 4)
+		meta.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+			return task.GetState() == datapb.CompactionTaskState_executing && ownsOutputs(task)
+		})).Run(func(context.Context, *datapb.CompactionTask) {
+			events = append(events, "own")
+		}).Return(nil).Once()
+		meta.EXPECT().CompleteCompactionMutation(mock.Anything, mock.MatchedBy(ownsOutputs), mock.Anything).
+			Run(func(context.Context, *datapb.CompactionTask, *datapb.CompactionPlanResult) {
+				events = append(events, "mutate")
+			}).Return(nil, newMetricMutation(), nil).Once()
+		meta.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+			return task.GetState() == datapb.CompactionTaskState_meta_saved && ownsOutputs(task)
+		})).Run(func(context.Context, *datapb.CompactionTask) {
+			events = append(events, "meta_saved")
+		}).Return(nil).Once()
+		meta.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+			return task.GetState() == datapb.CompactionTaskState_statistic && ownsOutputs(task)
+		})).Run(func(context.Context, *datapb.CompactionTask) {
+			events = append(events, "statistic")
+		}).Return(nil).Once()
+
+		task := newTask(meta)
+		task.QueryTaskOnWorker(cluster)
+
+		s.Equal([]string{"own", "mutate", "meta_saved", "statistic"}, events)
+		s.Equal(datapb.CompactionTaskState_statistic, task.GetTask().GetState())
+		s.True(ownsOutputs(task.GetTask()))
+	})
+
+	s.Run("post-mutation failure retains cleanup inventory", func() {
+		meta := NewMockCompactionMeta(s.T())
+		cluster := session.NewMockCluster(s.T())
+		cluster.EXPECT().QueryCompaction(int64(5), mock.Anything).Return(result, nil).Once()
+		meta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
+
+		events := make([]string, 0, 4)
+		meta.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+			return task.GetState() == datapb.CompactionTaskState_executing && ownsOutputs(task)
+		})).Run(func(context.Context, *datapb.CompactionTask) {
+			events = append(events, "own")
+		}).Return(nil).Once()
+		meta.EXPECT().CompleteCompactionMutation(mock.Anything, mock.MatchedBy(ownsOutputs), mock.Anything).
+			Run(func(context.Context, *datapb.CompactionTask, *datapb.CompactionPlanResult) {
+				events = append(events, "mutate")
+			}).Return(nil, newMetricMutation(), nil).Once()
+		meta.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+			return task.GetState() == datapb.CompactionTaskState_meta_saved && ownsOutputs(task)
+		})).Run(func(context.Context, *datapb.CompactionTask) {
+			events = append(events, "meta_save_failed")
+		}).Return(context.DeadlineExceeded).Once()
+		meta.EXPECT().SaveCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+			return compactionTaskNeedsCleanup(task.GetState()) && ownsOutputs(task)
+		})).Run(func(context.Context, *datapb.CompactionTask) {
+			events = append(events, "attempt_ended")
+		}).Return(nil).Once()
+
+		task := newTask(meta)
+		task.QueryTaskOnWorker(cluster)
+
+		s.Equal([]string{"own", "mutate", "meta_save_failed", "attempt_ended"}, events)
+		s.True(compactionTaskNeedsCleanup(task.GetTask().GetState()))
+		s.True(ownsOutputs(task.GetTask()), "cleanup must retain every possibly-published output ID")
+	})
+}
+
 func (s *ClusteringCompactionTaskSuite) TestQueryTaskOnWorkerSkipAnalyzing() {
 	s.Run("QueryTaskOnWorker skips when state is analyzing", func() {
 		task := s.generateBasicTask(true) // vector clustering key
@@ -1006,6 +1105,8 @@ func (s *ClusteringCompactionTaskSuite) TestProcessStatsState() {
 		s.True(task.Process())
 		s.Equal(datapb.CompactionTaskState_retrying, task.GetTask().GetState())
 		s.Equal(int32(0), task.GetTask().RetryTimes)
+		s.ElementsMatch([]int64{100000, 110000}, task.GetTask().GetResultSegments(),
+			"a regeneration failure must not erase the stats outputs cleanup owns")
 	})
 
 	s.Run("partition stats deserialize failed", func() {
@@ -1052,6 +1153,8 @@ func (s *ClusteringCompactionTaskSuite) TestProcessStatsState() {
 		s.True(task.Process())
 		s.Equal(datapb.CompactionTaskState_retrying, task.GetTask().GetState())
 		s.Equal(int32(0), task.GetTask().RetryTimes)
+		s.ElementsMatch([]int64{100000, 110000}, task.GetTask().GetResultSegments(),
+			"a regeneration failure must not erase the stats outputs cleanup owns")
 	})
 
 	s.Run("normal case", func() {
@@ -1120,8 +1223,8 @@ func (s *ClusteringCompactionTaskSuite) TestProcessStatsState() {
 	})
 
 	s.Run("not enable stats task", func() {
-		Params.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
-		defer Params.Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
+		oldSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
+		defer Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
 		task := s.generateBasicTask(false)
 		task.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_statistic), setTmpSegments(task.GetTask().GetResultSegments()), setResultSegments(nil))
 

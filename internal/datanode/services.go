@@ -708,24 +708,13 @@ func (node *DataNode) DropCopySegment(ctx context.Context, req *datapb.DropCopyS
 		return merr.Status(err), nil
 	}
 
-	// Check task state before removal
-	task := node.importTaskMgr.Get(req.GetTaskID())
-	if task != nil {
-		// If the task is a failed CopySegmentTask, cleanup copied files
-		if copyTask, ok := task.(*importv2.CopySegmentTask); ok {
-			taskState := copyTask.GetState()
-			if taskState == datapb.ImportTaskStateV2_Failed {
-				mlog.Info(context.TODO(), "task failed, triggering cleanup of copied files",
-					mlog.String("state", taskState.String()),
-					mlog.String("reason", copyTask.GetReason()))
-
-				// Call task's cleanup method
-				copyTask.CleanupCopiedFiles()
-			}
-		}
-	}
-
-	// Remove task from manager
+	// Deliberately no object cleanup here. A copy target path is a pure function
+	// of the target segment ID, so an abandoned attempt's files share every key
+	// with whatever attempt replaced it: deleting "its own" files here would
+	// delete the live data of the attempt that succeeded. DataCoord already
+	// reclaims them without that hazard -- a failed task drops its target
+	// segments, and the binlog orphan scan removes anything left under a segment
+	// meta no longer references.
 	node.importTaskMgr.Remove(req.GetTaskID())
 
 	mlog.Info(context.TODO(), "datanode drop copy segment done")

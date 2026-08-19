@@ -799,6 +799,14 @@ dataCoord:
     # mix is prioritized by level: mix compactions first, then L0 compactions, then clustering compactions.
     taskPrioritizer: level
     taskQueueCapacity: 100000 # compaction task queue size
+    # How many times a compaction may be rebuilt before it is left to the periodic trigger.
+    # Every compaction that ends without succeeding -- a worker refusal or reported failure, a
+    # DataCoord-side error, or an outcome that could not be established -- is retried by rebuilding
+    # the work under a fresh plan ID, so that an execution which may still be running cannot collide
+    # with the retry. This caps that rebuilding for work which fails for a reason a fresh plan ID
+    # cannot fix, such as bad input data. Values below 1 are treated as 1: the original attempt
+    # always runs.
+    maxAttempts: 10
     rpcTimeout: 10
     maxParallelTaskNum: -1 # Deprecated, see datanode.slot.slotCap
     dropTolerance: 3600 # Compaction task will be cleaned after finish longer than this time(in seconds)
@@ -888,6 +896,7 @@ dataCoord:
     fileNumPerSlot: 4 # The files number per slot for pre-import/import task.
     memoryLimitPerSlot: 160 # The memory limit (in MB) of buffer size per slot for pre-import/import task.
     maxSegmentsPerCopyTask: 100 # Maximum number of segments that can be grouped into a single copy task during snapshot restore.
+  externalCollectionMaxRetryTimes: 10 # Maximum number of in-process worker create, query, or execution failures before an external collection refresh job is marked failed. Each retry replaces only the failed task and reuses its manifest, file range, and owned segments. The counter resets when DataCoord restarts.
   gracefulStopTimeout: 5 # seconds. force stop node without graceful stop
   slot:
     clusteringCompactionUsage: 65535 # slot usage of clustering compaction task, setting it to 65536 means it takes up a whole worker.
@@ -901,10 +910,9 @@ dataCoord:
   sortCompaction:
     # Whether flushed and imported segments are sorted by primary key before being indexed and served.
     # Sorted segments locate a primary key with binary search instead of a full scan.
-    # The switch gates only the creation of new sorting work: segments already published as awaiting a sort
-    # (and import jobs already planned with one) are still sorted after this is turned off, because sorting
-    # is their only path to being served. Segments flushed while it is off are served unsorted and are
-    # picked up for sorting again after it is re-enabled.
+    # This is a static startup setting; changing it requires restarting DataCoord. Each import job snapshots
+    # the setting once when its tasks are planned, and its persisted segment plan remains authoritative after
+    # a restart.
     enable: true
   jsonShreddingTriggerCount: 10 # jsonkey stats task count per trigger
   jsonShreddingTriggerInterval: 10 # jsonkey task interval per trigger

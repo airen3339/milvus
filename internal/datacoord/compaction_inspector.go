@@ -244,6 +244,7 @@ func (c *compactionInspector) checkSchedule() {
 		mlog.Info(c.ctx, "fail to update compaction", mlog.Err(err))
 	}
 	c.cleanFailedTasks()
+	c.reconcileReplacements()
 	c.schedule()
 }
 
@@ -299,7 +300,7 @@ func (c *compactionInspector) schedule() []CompactionTask {
 	defer func() {
 		// Add back the excluded tasks
 		for _, t := range excluded {
-			c.queueTasks.Enqueue(t)
+			c.queueTasks.EnqueueReserved(t)
 		}
 	}()
 
@@ -307,7 +308,7 @@ func (c *compactionInspector) schedule() []CompactionTask {
 	// 1. no more task to schedule (the task queue is empty)
 	// 2. no available slots
 	for {
-		t, err := c.queueTasks.Dequeue()
+		t, err := c.queueTasks.DequeueAndReserve()
 		if err != nil {
 			break // 1. no more task to schedule
 		}
@@ -343,6 +344,11 @@ func (c *compactionInspector) schedule() []CompactionTask {
 			clusterLabelExcludes.Insert(t.GetLabel())
 			selected = append(selected, t)
 		}
+
+		// DequeueAndReserve protected this task's slot while the exclusion
+		// decision was being made. It is leaving the compaction queue now, so
+		// make that capacity available to producers.
+		c.queueTasks.ReleaseReservation()
 
 		// Read the node this task is counted under before Enqueue: dispatch is
 		// asynchronous, so the scheduler can assign one the moment the task is
@@ -414,122 +420,118 @@ func (c *compactionInspector) loadMeta() error {
 
 	for _, tasks := range triggers {
 		for _, task := range tasks {
-			if isCompactionTaskCleaned(task) {
-				mlog.Info(c.ctx, "compactionInspector loadMeta abandon compactionTask",
-					mlog.Int64("planID", task.GetPlanID()),
-					mlog.String("type", task.GetType().String()),
-					mlog.String("state", task.GetState().String()))
-				continue
-			} else {
-				t, err := c.buildCompactTask(task)
-				if err != nil {
-					mlog.Info(c.ctx, "compactionInspector loadMeta build compactionTask failed, try to clean it",
-						mlog.Int64("planID", task.GetPlanID()),
-						mlog.String("type", task.GetType().String()),
-						mlog.String("state", task.GetState().String()),
-						mlog.Err(err),
-					)
-					// Erase the unusable record. Nothing holds these inputs --
-					// admission never ran.
-					if dropErr := c.meta.DropCompactionTask(c.ctx, task); dropErr != nil {
-						return merr.Wrapf(dropErr, "failed to erase unbuildable compaction task %d", task.GetPlanID())
-					}
-					continue
-				}
-				// Terminal tasks are queued for cleanup before admission is even
-				// considered. Admission rejects a task whose inputs a snapshot
-				// protects -- which is exactly the state that terminated a sort
-				// task in the first place -- and dropping the task there would
-				// leave its inputs locked, so nothing would ever re-sort them.
-				if compactionTaskNeedsCleanup(task.GetState()) {
-					// Hand the task to the same asynchronous cleanup the runtime
-					// path uses, rather than cleaning it here: loadMeta runs
-					// before DataCoord reports ready, and the backlog is
-					// unbounded -- terminal tasks are only ever GC'd after they
-					// reach cleaned, so a cluster that ran with compaction
-					// disabled accumulates them indefinitely. Blocking readiness
-					// on that backlog would hold the whole coordinator behind
-					// metastore writes that the retry loop can just as well make
-					// afterwards. Cleanup also gets the channel and label
-					// exclusion it would not have had here.
-					c.cleaningGuard.Lock()
-					c.cleaningTasks[task.GetPlanID()] = t
-					c.cleaningGuard.Unlock()
-					mlog.Info(c.ctx, "compactionInspector loadMeta queued recovered terminal task for cleanup",
-						mlog.Int64("planID", task.GetPlanID()),
-						mlog.String("type", task.GetType().String()),
-						mlog.String("state", task.GetState().String()))
-					continue
-				}
-				// The replacement half of the pair described above: erase it
-				// and let the cleanup of the attempt it replaces write a fresh
-				// one, which is what that cleanup does anyway.
-				if lo.SomeBy(task.GetInputSegments(), func(segmentID int64) bool { return owedCleanup.Contain(segmentID) }) {
-					mlog.Info(c.ctx, "compactionInspector loadMeta erasing a replan whose predecessor is not cleaned yet",
-						mlog.Int64("planID", task.GetPlanID()),
-						mlog.String("type", task.GetType().String()),
-						mlog.String("state", task.GetState().String()))
-					if dropErr := c.meta.DropCompactionTask(c.ctx, task); dropErr != nil {
-						return merr.Wrapf(dropErr, "failed to erase premature compaction replan %d", task.GetPlanID())
-					}
-					continue
-				}
-				if err := c.admitCompactTask(task); err != nil {
-					mlog.Info(c.ctx, "compactionInspector loadMeta cannot admit compactionTask, try to clean it",
-						mlog.Int64("planID", task.GetPlanID()),
-						mlog.String("type", task.GetType().String()),
-						mlog.String("state", task.GetState().String()),
-						mlog.Err(err),
-					)
-					// Admission rejected this task, so it holds no inputs to
-					// release. The worker may still hold the plan itself, and
-					// erasing the record means nothing here will ever tell it
-					// otherwise -- that entry is reclaimed by the DataNode
-					// executor's TTL sweep, since the worker-side drop is
-					// best-effort by design and never retried or special-cased.
-					if dropErr := c.meta.DropCompactionTask(c.ctx, task); dropErr != nil {
-						return merr.Wrapf(dropErr, "failed to erase inadmissible compaction task %d", task.GetPlanID())
-					}
-					continue
-				}
-				if t.NeedReAssignNodeID() {
-					if err = c.submitTask(t); err != nil {
-						mlog.Info(c.ctx, "compactionInspector loadMeta submit task failed, try to clean it",
-							mlog.Int64("planID", task.GetPlanID()),
-							mlog.String("type", task.GetType().String()),
-							mlog.String("state", task.GetState().String()),
-							mlog.Err(err),
-						)
-						// admitCompactTask above already marked these inputs
-						// compacting. The record is about to go, so nothing will
-						// ever reach cleanup to release them -- do it here, as
-						// enqueueCompaction does on the same failure. Skipping it
-						// freezes the inputs for the rest of this process's life:
-						// canTriggerSortCompaction requires !isCompacting.
-						c.meta.SetSegmentsCompacting(context.Background(), t.GetTask().GetInputSegments(), false)
-						if dropErr := c.meta.DropCompactionTask(context.Background(), task); dropErr != nil {
-							return merr.Wrapf(dropErr, "failed to erase unqueueable compaction task %d", task.GetPlanID())
-						}
-						continue
-					}
-					mlog.Info(c.ctx, "compactionInspector loadMeta submitTask",
-						mlog.Int64("planID", t.GetTask().GetPlanID()),
-						mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
-						mlog.FieldCollectionID(t.GetTask().GetCollectionID()),
-						mlog.String("type", task.GetType().String()),
-						mlog.String("state", t.GetTask().GetState().String()))
-				} else {
-					c.restoreTask(t)
-					mlog.Info(c.ctx, "compactionInspector loadMeta restoreTask",
-						mlog.Int64("planID", t.GetTask().GetPlanID()),
-						mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
-						mlog.FieldCollectionID(t.GetTask().GetCollectionID()),
-						mlog.String("type", task.GetType().String()),
-						mlog.String("state", t.GetTask().GetState().String()))
-				}
+			if err := c.recoverTask(task, owedCleanup); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
+
+// eraseAtLoad drops a record recovery has decided can never run. A failure here
+// fails startup on purpose: every caller has already concluded the record must
+// go, and carrying on against a metastore that cannot be written would hide the
+// broken store until the first compaction needed it.
+func (c *compactionInspector) eraseAtLoad(ctx context.Context, task *datapb.CompactionTask, reason string) error {
+	if err := c.meta.DropCompactionTask(ctx, task); err != nil {
+		return merr.Wrapf(err, "failed to erase %s compaction task %d", reason, task.GetPlanID())
+	}
+	return nil
+}
+
+// recoverTask decides what one persisted record becomes on startup: forgotten,
+// queued for cleanup, deferred to its predecessor's cleanup, erased, or handed
+// back to the queue or the scheduler.
+func (c *compactionInspector) recoverTask(task *datapb.CompactionTask, owedCleanup typeutil.UniqueSet) error {
+	log := mlog.With(
+		mlog.Int64("planID", task.GetPlanID()),
+		mlog.String("type", task.GetType().String()),
+		mlog.String("state", task.GetState().String()))
+
+	if isCompactionTaskCleaned(task) {
+		log.Info(c.ctx, "compactionInspector loadMeta abandon compactionTask")
+		return nil
+	}
+
+	t, err := c.buildCompactTask(task)
+	if err != nil {
+		log.Info(c.ctx, "compactionInspector loadMeta build compactionTask failed, try to clean it", mlog.Err(err))
+		// Erase the unusable record. Nothing holds these inputs -- admission
+		// never ran.
+		return c.eraseAtLoad(c.ctx, task, "unbuildable")
+	}
+
+	// Terminal tasks are queued for cleanup before admission is even considered.
+	// Admission rejects a task whose inputs a snapshot protects -- which is
+	// exactly the state that terminated a sort task in the first place -- and
+	// dropping the task there would leave its inputs locked, so nothing would
+	// ever re-sort them.
+	if compactionTaskNeedsCleanup(task.GetState()) {
+		// Hand the task to the same asynchronous cleanup the runtime path uses,
+		// rather than cleaning it here: loadMeta runs before DataCoord reports
+		// ready, and the backlog is unbounded -- terminal tasks are only ever
+		// GC'd after they reach cleaned, so a cluster that ran with compaction
+		// disabled accumulates them indefinitely. Blocking readiness on that
+		// backlog would hold the whole coordinator behind metastore writes that
+		// the retry loop can just as well make afterwards. Cleanup also gets the
+		// channel and label exclusion it would not have had here.
+		// isCompacting is intentionally process-local, so recovery has to
+		// reconstruct the claim before producers are started. Merely putting the
+		// task in cleaningTasks only excludes dispatch: a trigger can still plan
+		// and admit the same inputs, after which this old task's
+		// resetSegmentCompacting would release the new owner's claim. Terminal
+		// cleanup bypasses normal admission (a snapshot may be why it
+		// terminated), so reserve the surviving inputs directly.
+		c.meta.SetSegmentsCompacting(c.ctx, task.GetInputSegments(), true)
+		c.cleaningGuard.Lock()
+		c.cleaningTasks[task.GetPlanID()] = t
+		c.cleaningGuard.Unlock()
+		log.Info(c.ctx, "compactionInspector loadMeta queued recovered terminal task for cleanup")
+		return nil
+	}
+
+	// The replacement half of the pair described above. Leave the record exactly
+	// as it is: its predecessor's cleanup finds it by its input set and reuses it
+	// instead of writing a fresh one, and the reconciler admits it once cleanup
+	// hands the inputs back. Submitting it here would race that cleanup for the
+	// inputs, and erasing it would only pay two metastore writes to rebuild what
+	// already exists.
+	if lo.SomeBy(task.GetInputSegments(), func(segmentID int64) bool { return owedCleanup.Contain(segmentID) }) {
+		log.Info(c.ctx, "compactionInspector loadMeta deferring a replan whose predecessor is not cleaned yet")
+		return nil
+	}
+
+	if err := c.admitCompactTask(task); err != nil {
+		log.Info(c.ctx, "compactionInspector loadMeta cannot admit compactionTask, try to clean it", mlog.Err(err))
+		// Admission rejected this task, so it holds no inputs to release. The
+		// worker may still hold the plan itself, and erasing the record means
+		// nothing here will ever tell it otherwise -- that entry is reclaimed by
+		// the DataNode executor's TTL sweep, since the worker-side drop is
+		// best-effort by design and never retried or special-cased.
+		return c.eraseAtLoad(c.ctx, task, "inadmissible")
+	}
+
+	if !t.NeedReAssignNodeID() {
+		c.restoreTask(t)
+		log.Info(c.ctx, "compactionInspector loadMeta restoreTask",
+			mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+			mlog.FieldCollectionID(t.GetTask().GetCollectionID()))
+		return nil
+	}
+
+	if err := c.submitTask(t); err != nil {
+		log.Info(c.ctx, "compactionInspector loadMeta submit task failed, try to clean it", mlog.Err(err))
+		// admitCompactTask above already marked these inputs compacting. The
+		// record is about to go, so nothing will ever reach cleanup to release
+		// them -- do it here, as enqueueCompaction does on the same failure.
+		// Skipping it freezes the inputs for the rest of this process's life:
+		// canTriggerSortCompaction requires !isCompacting.
+		c.meta.SetSegmentsCompacting(c.ctx, t.GetTask().GetInputSegments(), false)
+		return c.eraseAtLoad(c.ctx, task, "unqueueable")
+	}
+	log.Info(c.ctx, "compactionInspector loadMeta submitTask",
+		mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+		mlog.FieldCollectionID(t.GetTask().GetCollectionID()))
 	return nil
 }
 
@@ -539,15 +541,26 @@ func (c *compactionInspector) loadMeta() error {
 // keep a worker slot with nothing left to claim its result, while the replan is
 // already starting a second analysis.
 //
-// Strictly best-effort, and deliberately so: each release is attempted exactly
-// once, from this one call site (cleanup, after the task is settled), and a
-// failure is logged and forgotten. There is no retry, no pending-release
-// bookkeeping, and no special case for the paths that skip it entirely -- a
-// record dropped at recovery because it could not be admitted, or a drop that
-// outran its own create RPC and found nothing to remove. Every one of those is
-// bounded by the DataNode executor's TTL sweep (see terminalTaskTTL), which
-// reclaims an uncollected terminal entry without depending on anything outside
-// that process. This path only makes the common case reclaim sooner.
+// Strictly best-effort, and deliberately so: each release is attempted once
+// from here, and a failure is logged and forgotten. There is no retry, no
+// pending-release bookkeeping, and no special case for the paths that skip it
+// entirely -- a record dropped at recovery because it could not be admitted, or
+// a drop that outran its own create RPC and found nothing to remove. Every one
+// of those is bounded by the DataNode executor's TTL sweep (see
+// terminalTaskTTL), which reclaims an uncollected terminal entry without
+// depending on anything outside that process. This path only makes the common
+// case reclaim sooner.
+//
+// This is not the only sender, and is not meant to be. The global scheduler
+// drops the plan too when a task reaches a terminal state under its own
+// dispatch (schedule() on a create that terminated immediately, check() on a
+// query that ended the attempt), which for a replanned attempt is the ordinary
+// path and happens before cleanup ever runs. So a plan may be dropped more than
+// once. That is harmless by construction rather than by luck: the DataNode's
+// RemoveTask is idempotent, a drop for an executing plan is remembered and
+// applied at completion, and a drop for an entry already reclaimed is a no-op.
+// Deduplicating the two would mean tracking cross-component state whose only
+// payoff is saving an RPC that costs nothing when it lands twice.
 //
 // It runs on its own goroutine, tracked by stopWg. Both releases are RPCs
 // bounded only by dataCoord.requestTimeoutSeconds, and the analyze abort waits
@@ -604,10 +617,11 @@ func (c *compactionInspector) releaseWorkerResources(task *datapb.CompactionTask
 // the work had only just been re-queued. TriggerID is the work item; planID is
 // one attempt at it.
 //
-// Best effort by design. Every failure here leaves an ordinary abandoned task
-// behind -- its inputs already released by cleanup -- which the periodic trigger
-// picks up again. That includes losing the race for the input segments to
-// another task, which is not a failure at all: whoever won is doing this work.
+// Best effort by design. Every failure here leaves the abandoned predecessor
+// intact, so the next cleanup round can try again. Queue capacity is deliberately
+// not one of those failures: it is transient admission state, and the reconciler
+// retries admission of the durable record after the predecessor has handed off
+// its inputs.
 func (c *compactionInspector) buildReplacement(t CompactionTask) *datapb.CompactionTask {
 	old := t.GetTask()
 	log := mlog.With(
@@ -620,15 +634,14 @@ func (c *compactionInspector) buildReplacement(t CompactionTask) *datapb.Compact
 	// not be built right now, which is why the caller retries the round rather
 	// than cleaning without one.
 
-	// Everything that can fail is done here, before the caller cleans the old
-	// attempt: past that point a failure has no way to give the work back,
-	// because the record that said it was owed is gone. That includes the queue
-	// check -- refusing here costs a round, refusing after the clean loses the
-	// work.
-	if c.isFull() {
-		log.RatedInfo(c.ctx, rate.Limit(60), "compaction task queue is full, postponing replan")
-		return nil
-	}
+	// Everything needed to make the replacement durable is done here, before
+	// the caller cleans the old attempt: past that point an allocation or store
+	// failure has no way to give the work back. Queue admission is intentionally
+	// deferred until after cleanup. A full queue can otherwise form a cycle with
+	// cleaningTasks' channel/label exclusion: the queued task cannot run while
+	// this predecessor is cleaning, and this predecessor cannot clean while the
+	// queued task occupies the only slot. The reconciler retries admission of
+	// the durable record once capacity returns.
 
 	planID, err := c.allocator.AllocID(c.ctx)
 	if err != nil {
@@ -693,8 +706,9 @@ func (c *compactionInspector) buildReplacement(t CompactionTask) *datapb.Compact
 
 	// Persist before the caller cleans, so the debt is durable at every instant:
 	// first the old record carries it, then both do, then only the new one. A
-	// crash in that window is recovered by loadMeta, which submits the new
-	// record and cleans the old one exactly as this round would have. What is
+	// crash in that window is recovered on restart: loadMeta defers the pair,
+	// cleanup finds this record by its input set and reuses it, and the
+	// reconciler admits it once the clean hands the inputs back. What is
 	// left after the clean -- claiming the inputs and pushing onto the queue --
 	// touches no store and so cannot lose it.
 	if err := c.meta.SaveCompactionTask(c.ctx, newProto); err != nil {
@@ -706,42 +720,174 @@ func (c *compactionInspector) buildReplacement(t CompactionTask) *datapb.Compact
 	return newProto
 }
 
-// enqueueReplacement admits and persists a replacement built earlier, once
-// cleanup has released the inputs it needs to claim.
-func (c *compactionInspector) enqueueReplacement(replacement *datapb.CompactionTask) {
+// replacementForCleanup returns the durable replacement for a predecessor that
+// owes a rebuild, creating and persisting one only if none exists yet. An
+// existing record is found by its input set: a replacement copies its
+// predecessor's InputSegments unchanged, admission keeps live input sets
+// exclusive, and a terminated task holds its inputs until its clean releases
+// them -- so an unadmitted replan record overlapping a cleanup-bound record's
+// inputs can only be that record's replacement. Reusing it is what keeps a
+// clean that fails and retries from persisting one fresh record per round.
+func (c *compactionInspector) replacementForCleanup(t CompactionTask) *datapb.CompactionTask {
+	inputs := typeutil.NewUniqueSet(t.GetTask().GetInputSegments()...)
+
+	var existing *datapb.CompactionTask
+	c.meta.GetCompactionTaskMeta().Range(func(task *datapb.CompactionTask) bool {
+		if task.GetState() == datapb.CompactionTaskState_pipelining && task.GetRetryTimes() > 0 &&
+			lo.SomeBy(task.GetInputSegments(), func(segmentID int64) bool { return inputs.Contain(segmentID) }) {
+			existing = proto.Clone(task).(*datapb.CompactionTask)
+			return false
+		}
+		return true
+	})
+	if existing != nil {
+		return existing
+	}
+
+	return c.buildReplacement(t)
+}
+
+// reconcileReplacements drives every durable replan record that no runtime
+// structure owns toward one of its two terminal ownership states: queued, or
+// erased. It runs once per schedule round and re-derives everything from
+// persisted meta, so there is no runtime state to hand over and none to lose:
+// a record it cannot finish this round is found again on the next one, and
+// after a restart the same sweep resumes from the same persisted facts.
+//
+// The sweep is scoped to records with RetryTimes > 0. The replan path is the
+// only writer that persists a record before it is queued (enqueueCompaction
+// claims, persists, and queues in one call), and the replan is the only writer
+// of RetryTimes -- so the scope is exact, and a record a concurrent
+// enqueueCompaction is mid-flight with is never touched.
+func (c *compactionInspector) reconcileReplacements() {
+	// Snapshot which plans a runtime structure already owns. Only this function
+	// submits replan records, and it runs on the schedule loop alone, so the
+	// snapshot cannot go stale in the direction that would double-queue one.
+	known := typeutil.NewUniqueSet()
+	c.queueTasks.ForEach(func(t CompactionTask) {
+		known.Insert(t.GetTask().GetPlanID())
+	})
+	c.executingGuard.RLock()
+	for planID := range c.executingTasks {
+		known.Insert(planID)
+	}
+	c.executingGuard.RUnlock()
+	c.cleaningGuard.RLock()
+	for planID := range c.cleaningTasks {
+		known.Insert(planID)
+	}
+	c.cleaningGuard.RUnlock()
+
+	// Collect the unowned replan records first and bail out before deriving
+	// anything else. Having one is the exceptional case -- it means an attempt
+	// failed and its rebuild has not been queued yet -- so the steady-state cost
+	// of this round is a single walk that allocates nothing.
+	taskMeta := c.meta.GetCompactionTaskMeta()
+	var candidates []*datapb.CompactionTask
+	candidatePlans := typeutil.NewUniqueSet()
+	taskMeta.Range(func(task *datapb.CompactionTask) bool {
+		if task.GetState() == datapb.CompactionTaskState_pipelining &&
+			task.GetRetryTimes() > 0 && !known.Contain(task.GetPlanID()) {
+			candidates = append(candidates, proto.Clone(task).(*datapb.CompactionTask))
+			candidatePlans.Insert(task.GetPlanID())
+		}
+		return true
+	})
+	if len(candidates) == 0 {
+		return
+	}
+
+	// Now derive who holds which inputs. cleanupHeld inputs belong to a
+	// terminated record that has not finished cleanup -- its clean releases them
+	// last, so until then its replacement must not try admission. liveHeld
+	// inputs belong to every other record that is neither cleaned nor itself an
+	// unowned replan: a visible overlap there means another task owns the work.
+	cleanupHeld := typeutil.NewUniqueSet()
+	liveHeld := typeutil.NewUniqueSet()
+	taskMeta.Range(func(task *datapb.CompactionTask) bool {
+		switch {
+		case compactionTaskNeedsCleanup(task.GetState()):
+			cleanupHeld.Insert(task.GetInputSegments()...)
+		case candidatePlans.Contain(task.GetPlanID()):
+			// A candidate holds nothing: it is exactly what this round admits.
+		case !isCompactionTaskCleaned(task):
+			liveHeld.Insert(task.GetInputSegments()...)
+		}
+		return true
+	})
+
+	for _, replacement := range candidates {
+		c.driveReplacement(replacement, cleanupHeld, liveHeld)
+	}
+}
+
+// driveReplacement gives one unowned durable replan record its attempt for this
+// round. Every exit that is neither "queued" nor "erased" leaves the record
+// untouched, to be re-derived and retried on the next round.
+func (c *compactionInspector) driveReplacement(replacement *datapb.CompactionTask, cleanupHeld, liveHeld typeutil.UniqueSet) {
 	log := mlog.With(
 		mlog.Int64("newPlanID", replacement.GetPlanID()),
 		mlog.Int64("triggerID", replacement.GetTriggerID()),
 		mlog.String("type", replacement.GetType().String()))
+
+	// The predecessor still owns the inputs: it has not finished cleanup, and
+	// its clean releases them last. Trying admission now can only conflict.
+	if lo.SomeBy(replacement.GetInputSegments(), func(segmentID int64) bool { return cleanupHeld.Contain(segmentID) }) {
+		return
+	}
+
+	// Another task claimed these inputs after cleanup released them -- the
+	// lost-race outcome: whichever got there first owns the work, the loser's
+	// record is erased. Decided only on a winner VISIBLE in meta; a bare
+	// admission conflict below is not proof of one.
+	if lo.SomeBy(replacement.GetInputSegments(), func(segmentID int64) bool { return liveHeld.Contain(segmentID) }) {
+		log.Info(c.ctx, "compaction replan lost its inputs to another task, erasing its record")
+		if err := c.meta.DropCompactionTask(c.ctx, replacement); err != nil {
+			log.Warn(c.ctx, "failed to erase the outraced compaction replan, retrying next round", mlog.Err(err))
+		}
+		return
+	}
+
+	// Avoid taking and immediately releasing the segment claim while the queue
+	// is already full. submitTask can still lose the last-slot race after this
+	// check; that path is handled below the same way.
+	if c.isFull() {
+		return
+	}
 
 	// buildReplacement already wrote this record, so the path below deliberately
 	// does not go through enqueueCompaction: re-persisting it would add a
 	// metastore write that can fail after the work debt has nowhere else to live.
 	t, err := c.createCompactTask(replacement)
 	if err != nil {
-		// Admission is the last say on whether this work can still be done:
-		// ErrCompactionPlanConflict means another task claimed these inputs
-		// between cleanup releasing them and this call, and the rest mean the
-		// inputs are gone or protected. Either way this record has nothing left
-		// to do and is erased. If the erase fails it stays at pipelining, where
-		// the next loadMeta drops it on the same rejection.
+		// A conflict here, with no winner visible in meta above, is not
+		// decisive: it is either the predecessor's clean between its durable
+		// cleaned-write and its in-memory flag release, or a concurrent
+		// enqueueCompaction that claimed the inputs but has not persisted its
+		// record yet. Both resolve within a round -- the flags get released, or
+		// the winner's record becomes visible and the erase happens on the scan
+		// above. Erasing on the conflict alone would lose the work whenever the
+		// invisible claimant subsequently fails its own enqueue.
+		if errors.Is(err, merr.ErrCompactionPlanConflict) {
+			log.RatedInfo(c.ctx, rate.Limit(60), "compaction replan conflicts with an in-flight claim, retrying next round", mlog.Err(err))
+			return
+		}
+		// The rest are decisive: the inputs are gone or protected, and the
+		// record has nothing left to do. A failed erase is retried next round.
 		log.Info(c.ctx, "compaction replan not admitted, erasing its record", mlog.Err(err))
 		if dropErr := c.meta.DropCompactionTask(c.ctx, replacement); dropErr != nil {
-			log.Warn(c.ctx, "failed to erase the inadmissible compaction replan", mlog.Err(dropErr))
+			log.Warn(c.ctx, "failed to erase the inadmissible compaction replan, retrying next round", mlog.Err(dropErr))
 		}
 		return
 	}
 	if err := c.submitTask(t); err != nil {
-		// Lost the last queue slot to a concurrent enqueue -- buildReplacement
-		// checked. The record stays: it is the only remaining claim on this
-		// work, it reports as executing rather than as work that completed
-		// without running, and loadMeta resubmits it on the next restart. The
-		// inputs go back so the periodic trigger can pick them up meanwhile;
-		// whichever gets there first, the loser is dropped on the conflict.
+		// Queue admission is transient. Hand the inputs back and let the next
+		// round retry the SAME durable record.
 		c.meta.SetSegmentsCompacting(c.ctx, replacement.GetInputSegments(), false)
-		log.Warn(c.ctx, "compaction replan could not be queued, left for recovery", mlog.Err(err))
+		log.Warn(c.ctx, "compaction replan could not be queued, retrying next round", mlog.Err(err))
 		return
 	}
+	// queueTasks now owns the persisted record.
 	log.Info(c.ctx, "abandoned compaction attempt replanned under a fresh planID",
 		mlog.Int32("attempt", replacement.GetRetryTimes()))
 }
@@ -868,6 +1014,11 @@ func (c *compactionInspector) stop() {
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
 	})
+	// The reconciler runs only on the schedule loop and cleanup runs only on
+	// tracked goroutines, so this waits for every in-flight round to settle.
+	// Replans that are merely waiting need no draining: their records are
+	// already durable, and the next start re-derives them from meta exactly as
+	// the next round would have.
 	c.stopWg.Wait()
 }
 
@@ -954,18 +1105,22 @@ func (c *compactionInspector) enqueueCompaction(task *datapb.CompactionTask) err
 		return err
 	}
 
-	// Check the queue before persisting anything. submitTask can only fail by
-	// finding the queue full, and once the record is on disk a failure there
-	// leaves it with nothing to drive it: not in any queue, yet still
-	// pipelining, which the trigger reports as executing until a restart
-	// happens to resubmit it. Checking first turns that from a routine outcome
-	// into a lost race with a concurrent enqueue, and the erase below is what
-	// covers the remainder.
-	if c.isFull() {
+	// Claim capacity before persisting. The trigger manager and import checker
+	// enqueue concurrently, so a separate isFull check has a last-slot race:
+	// once SaveTaskMeta succeeds, a queue-full result would leave a durable task
+	// with no runtime owner. Other Enqueue calls count this reservation, making
+	// the store -> publish handoff failure-free.
+	if !c.queueTasks.TryReserve() {
 		c.meta.SetSegmentsCompacting(c.ctx, t.GetTask().GetInputSegments(), false)
 		log.RatedInfo(c.ctx, rate.Limit(60), "compaction task queue is full, not enqueuing")
 		return merr.WrapErrServiceQuotaExceeded("compaction task queue is full")
 	}
+	reserved := true
+	defer func() {
+		if reserved {
+			c.queueTasks.ReleaseReservation()
+		}
+	}()
 
 	taskCreateTS, err := c.allocator.AllocTimestamp(c.ctx)
 	if err != nil {
@@ -981,21 +1136,9 @@ func (c *compactionInspector) enqueueCompaction(task *datapb.CompactionTask) err
 		log.Warn(c.ctx, "Failed to enqueue compaction task, unable to save task meta", mlog.Err(err))
 		return err
 	}
-	if err = c.submitTask(t); err != nil {
-		log.Warn(c.ctx, "submit compaction task failed", mlog.Err(err))
-		c.meta.SetSegmentsCompacting(context.Background(), t.GetTask().GetInputSegments(), false)
-		// Erase the record too. It was persisted a few lines above and is now
-		// in no queue, so nothing will ever drive it: it would sit at
-		// pipelining -- which GetCompactionState still counts as executing --
-		// until a restart, where loadMeta happens to resubmit it. Dropping it
-		// puts the work back where an enqueue that failed before persisting
-		// would have left it: with the trigger, to be found again.
-		if dropErr := c.meta.DropCompactionTask(context.Background(), t.GetTask()); dropErr != nil {
-			log.Warn(c.ctx, "failed to erase the unqueueable compaction task",
-				mlog.Err(dropErr))
-		}
-		return err
-	}
+	c.queueTasks.EnqueueReserved(t)
+	reserved = false
+	metrics.DataCoordCompactionTaskNum.WithLabelValues(compactionMetricNode(t.GetTask().GetNodeID()), t.GetTask().GetType().String(), metrics.Pending).Inc()
 	log.Info(c.ctx, "Compaction plan submitted")
 	return nil
 }
@@ -1185,9 +1328,8 @@ func (c *compactionInspector) cleanFailedTasks() {
 			// afterwards leaves the trigger with nothing under it, reporting
 			// Completed for work that never ran. Leaving the task retrying
 			// instead costs one round and the next one tries again.
-			var replacement *datapb.CompactionTask
 			if compactionTaskOwedRebuild(t.GetTask()) {
-				if replacement = c.buildReplacement(t); replacement == nil {
+				if c.replacementForCleanup(t) == nil {
 					return
 				}
 			}
@@ -1198,19 +1340,13 @@ func (c *compactionInspector) cleanFailedTasks() {
 			cleaned := false
 			c.scheduler.Finalize(planID, func() { cleaned = t.Clean() })
 			if !cleaned {
-				// The old record still says the work is owed, so the next round
-				// builds the replacement again -- erase this one or a cleanup
-				// that keeps failing for a reason of its own (clustering drops
-				// partition stats from object storage, which can fail while the
-				// metastore is fine) leaves a record behind every round.
-				if replacement != nil {
-					if dropErr := c.meta.DropCompactionTask(c.ctx, replacement); dropErr != nil {
-						mlog.Warn(c.ctx, "failed to erase the replan of a task that could not be cleaned",
-							mlog.Int64("planID", planID),
-							mlog.Int64("newPlanID", replacement.GetPlanID()),
-							mlog.Err(dropErr))
-					}
-				}
+				// The predecessor still owns the inputs and still says the work
+				// is owed. The durable replacement stays untouched: the next
+				// cleanup round finds it by its input set and reuses it, and the
+				// reconciler leaves it alone for as long as the predecessor
+				// holds the inputs. Erasing and rebuilding here instead has an
+				// unrecoverable double-failure window: if the erase fails, the
+				// next round persists a second replacement over the first.
 				return
 			}
 			// Release ownership before anything slow: deleting from cleaningTasks
@@ -1220,16 +1356,16 @@ func (c *compactionInspector) cleanFailedTasks() {
 			c.cleaningGuard.Lock()
 			delete(c.cleaningTasks, planID)
 			c.cleaningGuard.Unlock()
-			// Finalize took the task out of dispatch, so the scheduler's own
-			// terminal-state branch will never send DropTaskOnWorker.
+			// Finalize took the task out of dispatch, so no further scheduler
+			// round can reach this task. A round that already observed the
+			// terminal state may have sent its own drop before that; see
+			// releaseWorkerResources on why a second one is harmless.
 			c.releaseWorkerResources(t.GetTask())
-
-			// Claim the inputs for the replacement last, now that cleanup has
-			// released them and the old attempt's worker-side resources are
-			// handed back, so the retry starts from a clean slate on both sides.
-			if replacement != nil {
-				c.enqueueReplacement(replacement)
-			}
+			// The replacement is NOT queued here: the reconciler on the schedule
+			// loop finds the durable record -- now that its predecessor no
+			// longer holds the inputs -- and admits it within a round. One
+			// driver, one code path, whether the clean happened in this process
+			// or before a restart.
 		}(t, planID)
 	}
 }
@@ -1239,7 +1375,7 @@ func (c *compactionInspector) cleanFailedTasks() {
 // not disagree: a stricter isFull would reject every new compaction while
 // Enqueue happily accepted the recovered ones.
 func (c *compactionInspector) isFull() bool {
-	return c.queueTasks.capacity > 0 && c.queueTasks.Len() >= c.queueTasks.capacity
+	return c.queueTasks.IsFull()
 }
 
 func (c *compactionInspector) checkDelay(t CompactionTask) {

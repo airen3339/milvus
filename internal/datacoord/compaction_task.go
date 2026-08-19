@@ -101,6 +101,37 @@ func isTerminalCompactionTaskState(state datapb.CompactionTaskState) bool {
 		state == datapb.CompactionTaskState_cleaned
 }
 
+// workerCallbackPreempted reports whether a worker callback must return without
+// doing anything. Callbacks are serialized by the scheduler's per-task lock (see
+// task.GlobalScheduler), but the inspector can still have ended the attempt and
+// queued it for cleanup between the dispatch and the callback. Any terminal
+// state counts, not just cleaned: proceeding would either mutate segment
+// metadata cleanup no longer knows about -- clustering persists its result
+// segments before recording their IDs on the task, which strands them for good
+// -- or create worker output after cleanup has handed the inputs to a
+// replacement attempt.
+func workerCallbackPreempted(t CompactionTask) bool {
+	return isTerminalCompactionTaskState(t.GetTask().GetState())
+}
+
+// noWorkerToQuery reports whether there is no owner to ask yet. A clustering
+// task carries NodeID 0 through its analyze phase, and any task just pushed back
+// to pipelining still sits in the scheduler's running set for one more round --
+// check() queries before it re-reads the state. Querying node 0 answers
+// ErrNodeNotFound, which abandons the attempt.
+func noWorkerToQuery(t CompactionTask) bool {
+	return t.GetTask().GetNodeID() <= 0
+}
+
+// cleanupAlreadyRan reports whether Clean has nothing left to do. It makes Clean
+// idempotent across retries -- and guards any future second caller: doClean's
+// resetSegmentCompacting must never run twice, or it could unlock inputs another
+// compaction has legitimately re-acquired. Unlike isCompactionTaskCleaned this
+// asks only about the cleaned state, never about unknown.
+func cleanupAlreadyRan(t CompactionTask) bool {
+	return t.GetTask().GetState() == datapb.CompactionTaskState_cleaned
+}
+
 // compactionTaskNeedsCleanup reports whether a task still owes its inputs the
 // cleanup pass -- every terminal state except cleaned, which already ran it.
 func compactionTaskNeedsCleanup(state datapb.CompactionTaskState) bool {

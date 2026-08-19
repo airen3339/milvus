@@ -18,7 +18,10 @@ package datacoord
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -71,6 +74,11 @@ type externalCollectionRefreshMeta struct {
 	tasks *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask]
 	// jobID -> (taskID -> Task)
 	jobTasks *typeutil.ConcurrentMap[int64, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask]]
+
+	// workerFailureCounts is intentionally process-local. A DataCoord restart
+	// grants active tasks a fresh retry budget, while wrappers recreated by the
+	// inspector in the same process continue sharing the count by taskID.
+	workerFailureCounts *typeutil.ConcurrentMap[int64, *atomic.Int64]
 }
 
 type externalCollectionRefreshMetaOption func(*externalCollectionRefreshMeta)
@@ -89,14 +97,15 @@ func newExternalCollectionRefreshMeta(
 	options ...externalCollectionRefreshMetaOption,
 ) (*externalCollectionRefreshMeta, error) {
 	m := &externalCollectionRefreshMeta{
-		ctx:            ctx,
-		catalog:        catalog,
-		jobLock:        lock.NewKeyLock[UniqueID](),
-		taskLock:       lock.NewKeyLock[int64](),
-		jobs:           typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob](),
-		collectionJobs: typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob]](),
-		tasks:          typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask](),
-		jobTasks:       typeutil.NewConcurrentMap[int64, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask]](),
+		ctx:                 ctx,
+		catalog:             catalog,
+		jobLock:             lock.NewKeyLock[UniqueID](),
+		taskLock:            lock.NewKeyLock[int64](),
+		jobs:                typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob](),
+		collectionJobs:      typeutil.NewConcurrentMap[UniqueID, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshJob]](),
+		tasks:               typeutil.NewConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask](),
+		jobTasks:            typeutil.NewConcurrentMap[int64, *typeutil.ConcurrentMap[int64, *datapb.ExternalCollectionRefreshTask]](),
+		workerFailureCounts: typeutil.NewConcurrentMap[int64, *atomic.Int64](),
 	}
 	for _, option := range options {
 		option(m)
@@ -553,7 +562,144 @@ func (m *externalCollectionRefreshMeta) AddTasksToJob(jobID int64, tasks []*data
 	return nil
 }
 
-// DropJob removes a job and all its associated tasks
+// ReplaceRetryTask atomically republishes one committed Retry task as a fresh
+// Init task while preserving the original task's immutable execution plan. The
+// job record is written last as the commit marker, so failover observes either
+// the old task or the replacement, never a task_ids entry without its task
+// record. The retired record stays uncommitted until DropJob removes all task
+// records for the job; keeping it makes the ordered over-limit catalog fallback
+// safe because it never deletes the task referenced by the old job marker.
+//
+// The returned bool is false when the replacement lost a race with a terminal
+// job transition or another replacement. Those are expected no-op outcomes.
+func (m *externalCollectionRefreshMeta) ReplaceRetryTask(
+	oldTaskID int64,
+	newTask *datapb.ExternalCollectionRefreshTask,
+) (bool, error) {
+	if newTask == nil {
+		return false, merr.WrapErrServiceInternalMsg("replacement task for %d is nil", oldTaskID)
+	}
+	oldTask, ok := m.tasks.Get(oldTaskID)
+	if !ok {
+		return false, nil
+	}
+
+	jobID := oldTask.GetJobId()
+	job, ok := m.jobs.Get(jobID)
+	if !ok {
+		return false, nil
+	}
+
+	m.jobLock.Lock(job.GetCollectionId())
+	defer m.jobLock.Unlock(job.GetCollectionId())
+	m.taskLock.Lock(jobID)
+	defer m.taskLock.Unlock(jobID)
+
+	job, ok = m.jobs.Get(jobID)
+	if !ok {
+		return false, nil
+	}
+	if isTerminalExternalRefreshJob(job) {
+		return false, nil
+	}
+
+	oldTask, ok = m.tasks.Get(oldTaskID)
+	if !ok || oldTask.GetState() != indexpb.JobState_JobStateRetry {
+		return false, nil
+	}
+	if newTask.GetTaskId() == 0 || newTask.GetTaskId() == oldTaskID {
+		return false, merr.WrapErrServiceInternalMsg(
+			"invalid replacement task ID %d for external refresh task %d",
+			newTask.GetTaskId(), oldTaskID,
+		)
+	}
+	if m.tasks.Contain(newTask.GetTaskId()) {
+		return false, merr.WrapErrServiceInternalMsg(
+			"replacement external refresh task %d already exists",
+			newTask.GetTaskId(),
+		)
+	}
+	if newTask.GetJobId() != jobID || newTask.GetCollectionId() != oldTask.GetCollectionId() {
+		return false, merr.WrapErrServiceInternalMsg(
+			"replacement external refresh task %d does not belong to job %d collection %d",
+			newTask.GetTaskId(), jobID, oldTask.GetCollectionId(),
+		)
+	}
+	if newTask.GetState() != indexpb.JobState_JobStateInit ||
+		newTask.GetVersion() != 0 || newTask.GetNodeId() != 0 ||
+		newTask.GetProgress() != 0 || newTask.GetFailReason() != "" ||
+		newTask.GetResultReady() || newTask.GetResultStorageVersion() != 0 ||
+		newTask.GetResultPath() != "" || len(newTask.GetResultChecksum()) != 0 ||
+		len(newTask.GetKeptSegments()) != 0 || len(newTask.GetUpdatedSegments()) != 0 {
+		return false, merr.WrapErrServiceInternalMsg(
+			"replacement external refresh task %d is not a clean Init task",
+			newTask.GetTaskId(),
+		)
+	}
+	if newTask.GetExternalSource() != oldTask.GetExternalSource() ||
+		newTask.GetExternalSpec() != oldTask.GetExternalSpec() ||
+		newTask.GetExploreManifestPath() != oldTask.GetExploreManifestPath() ||
+		newTask.GetFileIndexBegin() != oldTask.GetFileIndexBegin() ||
+		newTask.GetFileIndexEnd() != oldTask.GetFileIndexEnd() ||
+		newTask.GetOwnershipPlanVersion() != oldTask.GetOwnershipPlanVersion() ||
+		!slices.Equal(newTask.GetOwnedSegmentIds(), oldTask.GetOwnedSegmentIds()) {
+		return false, merr.WrapErrServiceInternalMsg(
+			"replacement external refresh task %d changed the execution plan of task %d",
+			newTask.GetTaskId(), oldTaskID,
+		)
+	}
+
+	cloneJob := proto.Clone(job).(*datapb.ExternalCollectionRefreshJob)
+	replacedIndex := -1
+	for index, taskID := range cloneJob.GetTaskIds() {
+		if taskID != oldTaskID {
+			continue
+		}
+		if replacedIndex >= 0 {
+			return false, merr.WrapErrServiceInternalMsg(
+				"job %d references duplicate task %d", jobID, oldTaskID,
+			)
+		}
+		replacedIndex = index
+	}
+	if replacedIndex < 0 {
+		return false, nil
+	}
+	cloneJob.TaskIds[replacedIndex] = newTask.GetTaskId()
+
+	actions := []metastore.UpdateAction{
+		metastore.AddRefreshTask(newTask),
+		metastore.SaveRefreshJob(cloneJob),
+	}
+	if err := m.catalog.Update(m.ctx, actions...); err != nil {
+		mlog.Warn(m.ctx, "replace external refresh retry task failed",
+			mlog.FieldJobID(jobID),
+			mlog.Int64("oldTaskID", oldTaskID),
+			mlog.FieldTaskID(newTask.GetTaskId()),
+			mlog.Err(err))
+		return false, err
+	}
+
+	m.tasks.Insert(newTask.GetTaskId(), newTask)
+	m.addToJobTasks(newTask)
+	m.jobs.Insert(jobID, cloneJob)
+	m.addToCollectionJobs(cloneJob)
+	if counter, ok := m.workerFailureCounts.GetAndRemove(oldTaskID); ok {
+		m.workerFailureCounts.Insert(newTask.GetTaskId(), counter)
+	}
+
+	mlog.Info(m.ctx, "replaced external refresh retry task",
+		mlog.FieldJobID(jobID),
+		mlog.Int64("oldTaskID", oldTaskID),
+		mlog.FieldTaskID(newTask.GetTaskId()))
+	return true, nil
+}
+
+// DropJob removes a job and all its associated tasks. The lock order is always
+// jobLock(collectionID) -> taskLock(jobID), matching composite task publication
+// and mutateTask. Holding taskLock through the catalog transaction and memory
+// removal prevents a task save from landing after the composite drop and
+// resurrecting an orphan record.
 func (m *externalCollectionRefreshMeta) DropJob(ctx context.Context, jobID int64) error {
 	job, ok := m.jobs.Get(jobID)
 	if !ok {
@@ -563,6 +709,8 @@ func (m *externalCollectionRefreshMeta) DropJob(ctx context.Context, jobID int64
 
 	m.jobLock.Lock(job.GetCollectionId())
 	defer m.jobLock.Unlock(job.GetCollectionId())
+	m.taskLock.Lock(jobID)
+	defer m.taskLock.Unlock(jobID)
 
 	// Re-fetch after lock
 	job, ok = m.jobs.Get(jobID)
@@ -599,6 +747,7 @@ func (m *externalCollectionRefreshMeta) DropJob(ctx context.Context, jobID int64
 
 	for _, taskID := range taskIDs {
 		m.tasks.Remove(taskID)
+		m.workerFailureCounts.Remove(taskID)
 	}
 	m.jobTasks.Remove(jobID)
 
@@ -773,7 +922,8 @@ func (m *externalCollectionRefreshMeta) getCommittedTasksLocked(job *datapb.Exte
 	return tasks, nil
 }
 
-// GetAllTasks returns all tasks (for inspector)
+// GetAllTasks returns all persisted task records, including retired retry
+// attempts retained until their parent job is garbage-collected.
 func (m *externalCollectionRefreshMeta) GetAllTasks() map[int64]*datapb.ExternalCollectionRefreshTask {
 	result := make(map[int64]*datapb.ExternalCollectionRefreshTask)
 	m.tasks.Range(func(taskID int64, task *datapb.ExternalCollectionRefreshTask) bool {
@@ -793,7 +943,10 @@ func (m *externalCollectionRefreshMeta) GetTaskState(taskID int64) indexpb.JobSt
 }
 
 // mutateTask is the Task counterpart of mutateJob: it applies a persisted
-// in-place mutation to a refresh task under the jobID-scoped task lock.
+// in-place mutation under jobLock(collectionID) -> taskLock(jobID). DropJob
+// takes the same locks in the same order, so a task mutation either commits
+// before the composite job drop or observes the task already removed; it can
+// never save a task record after its owning job was dropped.
 // See mutateJob for the skip/apply/abort return semantics.
 func (m *externalCollectionRefreshMeta) mutateTask(
 	taskID int64,
@@ -805,8 +958,12 @@ func (m *externalCollectionRefreshMeta) mutateTask(
 		return false, nil, merr.WrapErrServiceInternalMsg("task %d not found", taskID)
 	}
 
-	m.taskLock.Lock(task.GetJobId())
-	defer m.taskLock.Unlock(task.GetJobId())
+	collectionID := task.GetCollectionId()
+	jobID := task.GetJobId()
+	m.jobLock.Lock(collectionID)
+	defer m.jobLock.Unlock(collectionID)
+	m.taskLock.Lock(jobID)
+	defer m.taskLock.Unlock(jobID)
 
 	// Re-fetch after lock
 	task, ok = m.tasks.Get(taskID)
@@ -1007,6 +1164,70 @@ func (m *externalCollectionRefreshMeta) ClearTaskResultsByJobID(jobID int64) err
 		}
 	}
 	return nil
+}
+
+// RecordTaskWorkerFailure durably moves one worker attempt to Retry or Failed
+// and only then consumes its process-local retry budget.  The task metadata and
+// counter are updated while holding the same job-scoped task lock, so a
+// catalog outage cannot count the same terminal worker response repeatedly.
+//
+// Only Init/InProgress are live worker attempts. All other states are
+// idempotent no-ops: a Retry task must first be replaced by the inspector, and
+// ReplaceRetryTask transfers the counter to that fresh Init task before another
+// attempt can be counted. This also prevents a stale worker response from
+// moving a successfully finished task back into the retry state machine.
+func (m *externalCollectionRefreshMeta) RecordTaskWorkerFailure(
+	taskID int64,
+	maxRetryTimes int64,
+	reason string,
+) (updated *datapb.ExternalCollectionRefreshTask, failureCount int64, applied bool, err error) {
+	task, ok := m.tasks.Get(taskID)
+	if !ok {
+		return nil, 0, false, merr.WrapErrServiceInternalMsg("task %d not found", taskID)
+	}
+
+	jobID := task.GetJobId()
+	m.taskLock.Lock(jobID)
+	defer m.taskLock.Unlock(jobID)
+
+	task, ok = m.tasks.Get(taskID)
+	if !ok {
+		return nil, 0, false, merr.WrapErrServiceInternalMsg("task %d not found", taskID)
+	}
+	counter, _ := m.workerFailureCounts.GetOrInsert(taskID, &atomic.Int64{})
+	currentCount := counter.Load()
+	if task.GetState() != indexpb.JobState_JobStateInit && task.GetState() != indexpb.JobState_JobStateInProgress {
+		return proto.Clone(task).(*datapb.ExternalCollectionRefreshTask), currentCount, false, nil
+	}
+
+	failureCount = currentCount + 1
+	state := indexpb.JobState_JobStateRetry
+	if failureCount >= maxRetryTimes {
+		state = indexpb.JobState_JobStateFailed
+	}
+	failReason := fmt.Sprintf("worker failure %d/%d: %s", failureCount, maxRetryTimes, reason)
+
+	cloneTask := proto.Clone(task).(*datapb.ExternalCollectionRefreshTask)
+	cloneTask.State = state
+	cloneTask.FailReason = failReason
+	if err := m.catalog.SaveExternalCollectionRefreshTask(m.ctx, cloneTask); err != nil {
+		mlog.Warn(m.ctx, "record external refresh worker failure failed",
+			mlog.FieldJobID(jobID),
+			mlog.FieldTaskID(taskID),
+			mlog.Int64("nextFailureCount", failureCount),
+			mlog.Err(err))
+		return nil, currentCount, false, err
+	}
+
+	m.tasks.Insert(taskID, cloneTask)
+	m.addToJobTasks(cloneTask)
+	counter.Store(failureCount)
+	mlog.Info(m.ctx, "recorded external refresh worker failure",
+		mlog.FieldJobID(jobID),
+		mlog.FieldTaskID(taskID),
+		mlog.Int64("failureCount", failureCount),
+		mlog.String("state", state.String()))
+	return cloneTask, failureCount, true, nil
 }
 
 // UpdateTaskVersion updates task version and nodeID

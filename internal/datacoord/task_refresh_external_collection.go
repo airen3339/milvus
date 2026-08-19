@@ -18,10 +18,10 @@ package datacoord
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -57,6 +57,11 @@ type refreshExternalCollectionTask struct {
 	// net for missed events. Set by the manager during task wrapping; nil in
 	// unit tests.
 	processFinishedJob func(jobID int64)
+	// beginExecution/endExecution form the manager-owned job lease around worker
+	// callbacks. The lease closes the gap between a pending wrapper being popped
+	// from the scheduler queue and acquiring the scheduler's per-task lock.
+	beginExecution func(jobID int64) bool
+	endExecution   func(jobID int64)
 }
 
 var _ globalTask.Task = (*refreshExternalCollectionTask)(nil)
@@ -85,8 +90,15 @@ func (t *refreshExternalCollectionTask) GetTaskType() taskcommon.Type {
 }
 
 func (t *refreshExternalCollectionTask) GetTaskState() taskcommon.State {
+	state := t.GetState()
+	if state == indexpb.JobState_JobStateRetry {
+		// Retry is durable replacement debt handled by the inspector. Expose the
+		// old attempt as terminal to the global scheduler so it cannot dispatch
+		// the same task ID again while a fresh replacement is being published.
+		return taskcommon.Failed
+	}
 	// taskcommon.State is a type alias of indexpb.JobState, so this is type-safe.
-	return t.GetState()
+	return state
 }
 
 func (t *refreshExternalCollectionTask) GetTaskSlot() int64 {
@@ -104,6 +116,90 @@ func (t *refreshExternalCollectionTask) GetTaskTime(timeType taskcommon.TimeType
 
 func (t *refreshExternalCollectionTask) GetTaskVersion() int64 {
 	return t.GetVersion()
+}
+
+// retryWorkerFailure bounds how often a worker-reported failure is retried
+// before the job is settled.
+//
+// Known gap, deliberately not closed here (tracked by
+// https://github.com/milvus-io/milvus/issues/52445): the query path cannot tell
+// "the worker never had this task" -- a node that restarted and lost it --
+// apart from a genuine execution failure. Both arrive as JobStateFailed, so a
+// lost create response is retried as if the work itself had failed, and is
+// eventually settled as a failure once the cap is spent rather than being
+// re-dispatched. The bounded retry below keeps that from being instantly fatal;
+// it does not distinguish the two causes. Fixing it needs a distinguishable
+// not-found signal from the worker, which is a protocol change.
+func (t *refreshExternalCollectionTask) retryWorkerFailure(reason string) error {
+	maxRetryTimes := paramtable.Get().DataCoordCfg.ExternalCollectionMaxRetryTimes.GetAsInt64()
+	if maxRetryTimes < 1 {
+		maxRetryTimes = 1
+	}
+
+	updated, _, applied, err := t.refreshMeta.RecordTaskWorkerFailure(t.GetTaskId(), maxRetryTimes, reason)
+	if err != nil {
+		return err
+	}
+	if updated != nil {
+		t.ExternalCollectionRefreshTask = updated
+	}
+	if applied && updated.GetState() == indexpb.JobState_JobStateFailed && t.processFinishedJob != nil {
+		t.processFinishedJob(t.GetJobId())
+	}
+	return nil
+}
+
+func isTerminalExternalRefreshJob(job *datapb.ExternalCollectionRefreshJob) bool {
+	if job == nil {
+		return true
+	}
+	return job.GetState() == indexpb.JobState_JobStateFinished ||
+		job.GetState() == indexpb.JobState_JobStateFailed
+}
+
+// cancelForTerminalJob closes the scheduler tail race where a pending wrapper
+// has already been popped into an executor future just before GC drains the
+// scheduler maps. A missing or terminal job no longer owns worker work, so the
+// wrapper must become terminal locally even when its task metadata was already
+// removed and the best-effort state persistence cannot succeed.
+func (t *refreshExternalCollectionTask) cancelForTerminalJob(ctx context.Context, cluster session.Cluster) bool {
+	job := t.refreshMeta.GetJob(t.GetJobId())
+	if !isTerminalExternalRefreshJob(job) {
+		return false
+	}
+
+	reason := "job canceled"
+	if job != nil {
+		reason = fmt.Sprintf("job canceled in state %s", job.GetState().String())
+		if job.GetFailReason() != "" {
+			reason += ": " + job.GetFailReason()
+		}
+	}
+	if t.GetNodeId() != 0 {
+		if err := cluster.DropRefreshExternalCollectionTask(t.GetNodeId(), t.GetTaskId()); err != nil {
+			mlog.Warn(ctx, "failed to drop canceled external refresh task",
+				mlog.FieldTaskID(t.GetTaskId()),
+				mlog.Err(err))
+		}
+	}
+	if err := t.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, reason); err != nil {
+		mlog.Warn(ctx, "failed to persist external refresh cancellation; terminating scheduler wrapper locally",
+			mlog.FieldJobID(t.GetJobId()),
+			mlog.FieldTaskID(t.GetTaskId()),
+			mlog.Err(err))
+		t.SetState(indexpb.JobState_JobStateFailed, reason)
+	}
+	return true
+}
+
+// terminateIfOwnershipGone prevents a popped scheduler future from requeueing
+// itself when a concurrent composite DropJob won the metadata lock race after
+// the future's initial job check.
+func (t *refreshExternalCollectionTask) terminateIfOwnershipGone(reason string) {
+	job := t.refreshMeta.GetJob(t.GetJobId())
+	if isTerminalExternalRefreshJob(job) || t.refreshMeta.GetTask(t.GetTaskId()) == nil {
+		t.SetState(indexpb.JobState_JobStateFailed, reason)
+	}
 }
 
 // validateSource checks if this task's external source matches the current collection source
@@ -640,45 +736,64 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 		mlog.FieldCollectionID(t.GetCollectionId()),
 		mlog.FieldNodeID(nodeID),
 	)
-	var err error
-	defer func() {
-		if err != nil {
-			log.Warn(ctx, "failed to create refresh task on worker", mlog.Err(err))
-			if updateErr := t.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, err.Error()); updateErr != nil {
-				log.Warn(ctx, "failed to persist Failed state after create error", mlog.Err(updateErr))
-			}
+	if t.beginExecution != nil {
+		if !t.beginExecution(t.GetJobId()) {
+			t.SetState(indexpb.JobState_JobStateFailed, "job canceled before worker dispatch")
+			return
 		}
-	}()
+		if t.endExecution != nil {
+			defer t.endExecution(t.GetJobId())
+		}
+	}
+	// A replacement reuses the same immutable manifest range and owned segments,
+	// so it cannot repair a malformed plan or invalid local metadata. Keep those
+	// failures terminal and separate from transient failures that happen before
+	// any worker RPC is sent.
+	failPermanent := func(cause error) {
+		log.Warn(ctx, "external refresh task is not dispatchable", mlog.Err(cause))
+		if updateErr := t.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, cause.Error()); updateErr != nil {
+			log.Warn(ctx, "failed to persist Failed state for an invalid refresh task", mlog.Err(updateErr))
+			t.terminateIfOwnershipGone(cause.Error())
+		}
+	}
 
 	log.Info(ctx, "creating refresh task on worker",
 		mlog.Int64("fileIndexBegin", t.GetFileIndexBegin()),
 		mlog.Int64("fileIndexEnd", t.GetFileIndexEnd()),
 		mlog.Int64("fileCount", t.GetFileIndexEnd()-t.GetFileIndexBegin()),
 		mlog.Int("ownedSegments", len(t.GetOwnedSegmentIds())))
+	if t.cancelForTerminalJob(ctx, cluster) {
+		return
+	}
 
 	if t.mt == nil {
-		err = merr.WrapErrServiceInternalMsg("meta is nil, cannot create task on worker")
+		failPermanent(merr.WrapErrServiceInternalMsg("meta is nil, cannot create task on worker"))
 		return
 	}
 	if !isSupportedExternalRefreshOwnershipPlanVersion(t.GetOwnershipPlanVersion()) {
-		err = merr.WrapErrServiceInternalMsg(
+		failPermanent(merr.WrapErrServiceInternalMsg(
 			"external refresh task %d has unsupported ownership plan version %d; retry refresh",
 			t.GetTaskId(),
 			t.GetOwnershipPlanVersion(),
-		)
+		))
 		return
 	}
 
-	// Persist task version and nodeID before dispatching to worker
-	if err = t.refreshMeta.UpdateTaskVersion(t.GetTaskId(), nodeID); err != nil {
-		log.Warn(ctx, "failed to update task version", mlog.Err(err))
+	// No worker has seen the task yet. A catalog failure here is safe to retry
+	// with the same Init task ID; the global scheduler supplies exponential
+	// backoff and no worker-failure attempt is consumed.
+	if err := t.refreshMeta.UpdateTaskVersion(t.GetTaskId(), nodeID); err != nil {
+		log.Warn(ctx, "failed to update task version; keeping task Init for retry", mlog.Err(err))
+		// A concurrent job/task drop is not a transient catalog failure. End the
+		// detached scheduler wrapper locally so it cannot retry work with no owner.
+		t.terminateIfOwnershipGone(err.Error())
 		return
 	}
 
 	// Re-read task from meta to sync in-memory state (nodeID and version)
 	updatedTask := t.refreshMeta.GetTask(t.GetTaskId())
 	if updatedTask == nil {
-		err = merr.WrapErrServiceInternalMsg("task %d not found after version update", t.GetTaskId())
+		failPermanent(merr.WrapErrServiceInternalMsg("task %d not found after version update", t.GetTaskId()))
 		return
 	}
 	t.ExternalCollectionRefreshTask = updatedTask
@@ -688,7 +803,7 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 	seenOwnedSegments := make(map[int64]struct{}, len(t.GetOwnedSegmentIds()))
 	for _, segmentID := range ownedSegmentIDs {
 		if _, ok := seenOwnedSegments[segmentID]; ok {
-			err = merr.WrapErrServiceInternalMsg("task %d contains duplicate owned segment %d", t.GetTaskId(), segmentID)
+			failPermanent(merr.WrapErrServiceInternalMsg("task %d contains duplicate owned segment %d", t.GetTaskId(), segmentID))
 			return
 		}
 		seenOwnedSegments[segmentID] = struct{}{}
@@ -698,20 +813,20 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 	for i, segmentID := range ownedSegmentIDs {
 		segment := segmentSnapshots[i]
 		if segment == nil {
-			err = merr.WrapErrServiceInternalMsg("owned segment %d not found for task %d", segmentID, t.GetTaskId())
+			failPermanent(merr.WrapErrServiceInternalMsg("owned segment %d not found for task %d", segmentID, t.GetTaskId()))
 			return
 		}
 		if segment.GetCollectionID() != t.GetCollectionId() {
-			err = merr.WrapErrServiceInternalMsg(
+			failPermanent(merr.WrapErrServiceInternalMsg(
 				"owned segment %d belongs to collection %d, expected %d",
 				segmentID,
 				segment.GetCollectionID(),
 				t.GetCollectionId(),
-			)
+			))
 			return
 		}
 		if !isSegmentHealthy(segment) {
-			err = merr.WrapErrServiceInternalMsg("owned segment %d is not active", segmentID)
+			failPermanent(merr.WrapErrServiceInternalMsg("owned segment %d is not active", segmentID))
 			return
 		}
 		currentSegments = append(currentSegments, segment.SegmentInfo)
@@ -724,7 +839,10 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 
 	idBegin, idEnd, err := t.allocator.AllocN(preAllocCount)
 	if err != nil {
-		log.Warn(ctx, "failed to batch allocate segment IDs", mlog.Err(err))
+		// Allocation happens before dispatch. Retrying the same task is safe even
+		// if an allocator consumed a range before returning an ambiguous error:
+		// no worker can reference that range yet.
+		log.Warn(ctx, "failed to batch allocate segment IDs; keeping task Init for retry", mlog.Err(err))
 		return
 	}
 
@@ -747,11 +865,11 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 	// lock, before they are supported.
 	collInfo := t.mt.GetCollection(t.GetCollectionId())
 	if collInfo == nil {
-		err = merr.WrapErrServiceInternalMsg("collection %d not found in meta", t.GetCollectionId())
+		failPermanent(merr.WrapErrServiceInternalMsg("collection %d not found in meta", t.GetCollectionId()))
 		return
 	}
 	if len(collInfo.Partitions) != 1 {
-		err = merr.WrapErrServiceInternalMsg("external collection %d expected exactly 1 partition, got %d", t.GetCollectionId(), len(collInfo.Partitions))
+		failPermanent(merr.WrapErrServiceInternalMsg("external collection %d expected exactly 1 partition, got %d", t.GetCollectionId(), len(collInfo.Partitions)))
 		return
 	}
 	partitionID := collInfo.Partitions[0]
@@ -775,26 +893,40 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 	}
 
 	// Submit task to worker via unified task system
-	err = cluster.CreateRefreshExternalCollectionTask(nodeID, req)
-	if err != nil {
-		if errors.Is(err, merr.ErrServiceTooManyRequests) {
-			// The worker refused because its refresh worker pool is saturated.
-			// Nothing was accepted, so this is a retryable back-pressure signal,
-			// not a task failure: leave the state Init and let the scheduler
-			// back off and dispatch it again -- persisting Failed here would
-			// permanently kill a refresh that merely arrived while the node was
-			// busy.
-			log.Warn(ctx, "worker refused refresh task, retrying later", mlog.Err(err))
-			err = nil
+	if workerErr := cluster.CreateRefreshExternalCollectionTask(nodeID, req); workerErr != nil {
+		if errors.Is(workerErr, merr.ErrServiceTooManyRequests) {
+			// Admission rejection is not an execution attempt.  Keep the same
+			// task ID in Init so the global scheduler's per-task exponential
+			// backoff remains attached and no worker-failure budget is consumed.
+			log.Info(ctx, "external collection worker has no free slot; retrying with scheduler backoff",
+				mlog.Err(workerErr))
 			return
 		}
-		log.Warn(ctx, "failed to create refresh task on worker", mlog.Err(err))
+		// The create RPC is an at-least-once dispatch boundary. Whether the
+		// worker accepted it and lost the response or failed before acceptance, a
+		// fresh dispatch is safe: only the result selected by DataCoord is
+		// committed, and unreferenced output files are reclaimed by orphan GC.
+		log.Warn(ctx, "failed to create refresh task on worker, recording worker failure", mlog.Err(workerErr))
+		if updateErr := t.retryWorkerFailure(workerErr.Error()); updateErr != nil {
+			log.Warn(ctx, "failed to persist refresh task state after create error", mlog.Err(updateErr))
+			t.terminateIfOwnershipGone(workerErr.Error())
+		}
 		return
 	}
 
-	// Mark task as in progress - QueryTaskOnWorker will check completion
-	if err = t.UpdateStateWithMeta(indexpb.JobState_JobStateInProgress, ""); err != nil {
-		log.Warn(ctx, "failed to update task state to InProgress", mlog.Err(err))
+	// Create succeeded, so this is now a real worker attempt even if persisting
+	// InProgress fails. Record exactly one failure through the same durable
+	// Retry/Failed transition used for RPC-unknown and worker-reported failures.
+	// RecordTaskWorkerFailure increments its process-local counter only after the
+	// state write succeeds; if the catalog remains unavailable the wrapper stays
+	// Init and the scheduler safely retries without inventing a consumed attempt.
+	if persistErr := t.UpdateStateWithMeta(indexpb.JobState_JobStateInProgress, ""); persistErr != nil {
+		attemptErr := merr.Wrap(persistErr, "worker accepted external refresh task but persisting InProgress failed")
+		log.Warn(ctx, "worker accepted refresh task but its InProgress state was not persisted", mlog.Err(attemptErr))
+		if updateErr := t.retryWorkerFailure(attemptErr.Error()); updateErr != nil {
+			log.Warn(ctx, "failed to persist refresh task retry after InProgress persistence failure", mlog.Err(updateErr))
+			t.terminateIfOwnershipGone(attemptErr.Error())
+		}
 		return
 	}
 
@@ -802,29 +934,18 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 }
 
 func (t *refreshExternalCollectionTask) QueryTaskOnWorker(cluster session.Cluster) {
-	// Check if job has been canceled/superseded before querying worker
-	job := t.refreshMeta.GetJob(t.GetJobId())
-	if job == nil {
-		mlog.Info(context.TODO(), "job not found, task has been canceled")
-		// Best-effort cleanup: try to drop task on worker if it was assigned
-		if t.GetNodeId() != 0 {
-			_ = cluster.DropRefreshExternalCollectionTask(t.GetNodeId(), t.GetTaskId())
+	if t.beginExecution != nil {
+		if !t.beginExecution(t.GetJobId()) {
+			t.SetState(indexpb.JobState_JobStateFailed, "job canceled before worker query")
+			return
 		}
-		if err := t.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "job canceled"); err != nil {
-			mlog.Warn(context.TODO(), "failed to persist Failed state after job cancellation", mlog.Err(err))
+		if t.endExecution != nil {
+			defer t.endExecution(t.GetJobId())
 		}
-		return
 	}
-	if job.GetState() == indexpb.JobState_JobStateFailed {
-		mlog.Info(context.TODO(), "job has been marked as failed, canceling task",
-			mlog.String("jobFailReason", job.GetFailReason()))
-		// Best-effort cleanup: try to drop task on worker if it was assigned
-		if t.GetNodeId() != 0 {
-			_ = cluster.DropRefreshExternalCollectionTask(t.GetNodeId(), t.GetTaskId())
-		}
-		if err := t.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, "job canceled: "+job.GetFailReason()); err != nil {
-			mlog.Warn(context.TODO(), "failed to persist Failed state after job cancellation", mlog.Err(err))
-		}
+
+	// Check if job has been canceled/superseded before querying worker.
+	if t.cancelForTerminalJob(context.TODO(), cluster) {
 		return
 	}
 
@@ -832,9 +953,8 @@ func (t *refreshExternalCollectionTask) QueryTaskOnWorker(cluster session.Cluste
 	resp, err := cluster.QueryRefreshExternalCollectionTask(t.GetNodeId(), t.GetTaskId())
 	if err != nil {
 		mlog.Warn(context.TODO(), "query refresh task result failed", mlog.Err(err))
-		// If query fails, mark task as failed
-		if updateErr := t.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, fmt.Sprintf("query task failed: %v", err)); updateErr != nil {
-			mlog.Warn(context.TODO(), "failed to persist Failed state after query error", mlog.Err(updateErr))
+		if updateErr := t.retryWorkerFailure(fmt.Sprintf("query task failed: %v", err)); updateErr != nil {
+			mlog.Warn(context.TODO(), "failed to persist refresh task state after query error", mlog.Err(updateErr))
 		}
 		return
 	}
@@ -871,12 +991,11 @@ func (t *refreshExternalCollectionTask) QueryTaskOnWorker(cluster session.Cluste
 		mlog.Info(context.TODO(), "refresh task completed successfully")
 
 	case indexpb.JobState_JobStateFailed:
-		// Task failed
-		if err := t.UpdateStateWithMeta(state, failReason); err != nil {
-			mlog.Warn(context.TODO(), "failed to update task state to Failed", mlog.Err(err))
+		if err := t.retryWorkerFailure(failReason); err != nil {
+			mlog.Warn(context.TODO(), "failed to persist refresh task state after worker failure", mlog.Err(err))
 			return
 		}
-		mlog.Warn(context.TODO(), "refresh task failed", mlog.String("reason", failReason))
+		mlog.Warn(context.TODO(), "refresh task failed on worker", mlog.String("reason", failReason))
 
 	case indexpb.JobState_JobStateInProgress, indexpb.JobState_JobStateNone, indexpb.JobState_JobStateInit:
 		// Task still in progress or not yet picked up by scheduler, no action needed
@@ -884,11 +1003,8 @@ func (t *refreshExternalCollectionTask) QueryTaskOnWorker(cluster session.Cluste
 			mlog.String("state", state.String()))
 
 	case indexpb.JobState_JobStateRetry:
-		// Task needs retry - mark as failed
-		mlog.Warn(context.TODO(), "refresh task in unexpected state, marking as failed",
-			mlog.String("state", state.String()))
-		if err := t.UpdateStateWithMeta(indexpb.JobState_JobStateFailed, fmt.Sprintf("task in unexpected state: %s", state.String())); err != nil {
-			mlog.Warn(context.TODO(), "failed to persist Failed state for retry branch", mlog.Err(err))
+		if err := t.retryWorkerFailure(failReason); err != nil {
+			mlog.Warn(context.TODO(), "failed to persist refresh task state requested by worker", mlog.Err(err))
 		}
 
 	default:

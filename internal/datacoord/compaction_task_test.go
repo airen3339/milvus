@@ -285,9 +285,9 @@ func TestCompactionTaskReleasesInputSegmentsOnlyInCleanup(t *testing.T) {
 }
 
 // A callback that reaches a terminal task must stop before it touches anything.
-// Clustering persists its result segments and only then records their IDs on the
-// task; if the guard sat on the metadata write instead, those segments would be
-// on disk with nothing left to reference them once cleanup ran.
+// Even though clustering durably records output IDs before publishing segment
+// metadata, a callback after cleanup could create output after those IDs had
+// already been classified and the inputs handed to a replacement attempt.
 func TestCompactionTaskWorkerCallbacksStopAtTerminalState(t *testing.T) {
 	for _, terminal := range []datapb.CompactionTaskState{
 		datapb.CompactionTaskState_completed,

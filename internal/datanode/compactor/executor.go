@@ -243,7 +243,7 @@ func (e *executor) Start(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sweepTicker.C:
-			e.sweepTerminalTasks()
+			e.sweepTerminalTasks(ctx)
 		case task := <-e.taskCh:
 			GetExecPool().Submit(func() (any, error) {
 				e.executeTask(task)
@@ -264,7 +264,7 @@ func (e *executor) Start(ctx context.Context) {
 // completeTask still needs them. The longest compaction budget DataCoord
 // allows is an hour, far inside the TTL, so a terminal entry this old has no
 // owner left to collect it.
-func (e *executor) sweepTerminalTasks() {
+func (e *executor) sweepTerminalTasks(ctx context.Context) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -275,7 +275,7 @@ func (e *executor) sweepTerminalTasks() {
 		if task.finishedAt.IsZero() || time.Since(task.finishedAt) <= terminalTaskTTL {
 			continue
 		}
-		mlog.Info(context.TODO(), "reclaiming uncollected compaction task entry",
+		mlog.Info(ctx, "reclaiming uncollected compaction task entry",
 			mlog.Int64("planID", planID),
 			mlog.String("state", task.state.String()),
 			mlog.Duration("age", time.Since(task.finishedAt)))

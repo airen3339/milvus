@@ -27,7 +27,7 @@ import (
 	"time"
 
 	"github.com/blang/semver/v4"
-	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -173,6 +173,13 @@ type CopySegmentTask interface {
 // copySegmentTask implements CopySegmentTask with atomic state updates.
 type copySegmentTask struct {
 	task atomic.Pointer[datapb.CopySegmentTask] // Atomic pointer for concurrent access
+	// replanCommitted is an in-process scheduler fence. Once a replacement is
+	// durable, this attempt must leave the scheduler even if retiring its target
+	// segments or task record fails. The protobuf state deliberately stays
+	// InProgress so the job checker does not mistake a superseded attempt for a
+	// failed restore; recovery derives the same fence from the duplicate source
+	// mappings before it reloads either task.
+	replanCommitted atomic.Bool
 
 	ctx          context.Context
 	copyMeta     CopySegmentMeta          // For accessing job metadata and updating task state
@@ -274,6 +281,7 @@ func (t *copySegmentTask) Clone() CopySegmentTask {
 		times:        t.times,
 	}
 	cloned.task.Store(proto.Clone(t.task.Load()).(*datapb.CopySegmentTask))
+	cloned.replanCommitted.Store(t.replanCommitted.Load())
 	return cloned
 }
 
@@ -293,6 +301,9 @@ func (t *copySegmentTask) GetTaskType() taskcommon.Type {
 
 // GetTaskState returns the generic task state for scheduler.
 func (t *copySegmentTask) GetTaskState() taskcommon.State {
+	if t.replanCommitted.Load() {
+		return taskcommon.Failed
+	}
 	return taskcommon.FromCopySegmentState(t.GetState())
 }
 
@@ -428,24 +439,171 @@ func (t *copySegmentTask) markTaskAndJobFailed(reason string) {
 		WrapCopySegmentTaskLog(t, mlog.String("reason", reason))...)
 }
 
-// isCopyTaskLostOnWorker reports whether a QueryCopySegment error means the
-// worker-side task is confirmed lost, as opposed to a transient transport error.
+// replanUnderFreshIdentity rebuilds this task's remaining work as a NEW task:
+// same job, same source segments, a fresh task ID and a fresh set of target
+// segment IDs.
 //
-// Confirmed-loss signals (audited against every construction site on the
-// QueryCopySegment path):
-//   - merr.ErrNodeNotFound: the node manager no longer knows the assigned
-//     DataNode (its session was removed after a restart/replacement), so its
-//     in-memory task manager — and the task with it — is gone.
-//   - merr.ErrImportSysFailed: on this RPC the code is produced only by the
-//     DataNode's task-not-found branch (importv2.WrapTaskNotFoundError when the
-//     queried task is absent from its task manager), i.e. the DataNode is alive
-//     but restarted and lost the task.
+// Why a fresh identity rather than another attempt at the same one. An abandoned
+// attempt is not necessarily a stopped attempt -- the worker may still be
+// copying -- and every target object key is a pure function of the target
+// segment ID. Re-dispatching under the same IDs therefore points two live
+// attempts at the same keys, and nothing downstream can tell their output apart:
+// not the DataNode task manager, which fences by task ID; not
+// validateCopySegmentResults, which fences by target segment ID; not a cleanup
+// pass, which would be deleting keys the survivor owns. Giving the retry its own
+// IDs makes the collision impossible by construction, and whatever the old
+// attempt still writes is unreferenced and reclaimed by GC. Index output already
+// worked this way -- a fresh buildID per dispatch -- so this closes the half of
+// the rule that binlog output was missing.
 //
-// Everything else (gRPC transport errors, node briefly not serving/not ready,
-// response decode failures) may coexist with a still-running worker task and
-// must be retried by polling, not by re-dispatching.
-func isCopyTaskLostOnWorker(err error) bool {
-	return errors.Is(err, merr.ErrNodeNotFound) || errors.Is(err, merr.ErrImportSysFailed)
+// Ordering. The replacement is persisted first, then the old targets are made
+// reclaimable, and only then is the old record retired. The old record is the
+// durable cleanup inventory, so deleting it before the target-state write
+// succeeds would turn a transient metadata failure into a permanent Importing
+// segment leak. A crash anywhere in the handoff leaves at least one owner;
+// recovery keeps the newer task and finishes cleaning the older one (see
+// reconcileReplannedTasks).
+func (t *copySegmentTask) replanUnderFreshIdentity(ctx context.Context) (CopySegmentTask, error) {
+	old := t.GetTaskId()
+	mappings := t.GetIdMappings()
+	if len(mappings) == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("copy segment task %d has no ID mappings to replan", old)
+	}
+
+	newTaskID, err := t.alloc.AllocID(ctx)
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to allocate a copy segment replan task ID")
+	}
+	segmentIDStart, _, err := t.alloc.AllocN(int64(len(mappings)))
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to allocate copy segment replan target IDs")
+	}
+
+	// Clone each target rather than rebuilding it from the snapshot: the row
+	// count, positions, level, storage version and commit timestamp were all
+	// settled when the job was planned and must survive the replan unchanged.
+	// Only the identity moves.
+	newMappings := make([]*datapb.CopySegmentIDMapping, 0, len(mappings))
+	retired := make([]int64, 0, len(mappings))
+	registered := make([]int64, 0, len(mappings))
+	// Until the replacement record is committed, the segments registered below
+	// are named by nothing. Anything that returns before that point has to take
+	// them back, or they sit in the target collection as Importing forever --
+	// dropped-segment GC only ever looks at Dropped.
+	abortRegistration := func() {
+		if len(registered) == 0 {
+			return
+		}
+		ops := lo.Map(registered, func(segmentID int64, _ int) UpdateOperator {
+			return UpdateStatusOperator(segmentID, commonpb.SegmentState_Dropped)
+		})
+		if err := t.meta.UpdateSegmentsInfo(ctx, ops...); err != nil {
+			mlog.Warn(ctx, "failed to drop the targets of an abandoned copy segment replan",
+				WrapCopySegmentTaskLog(t, mlog.Int64s("targetSegmentIDs", registered), mlog.Err(err))...)
+		}
+	}
+
+	for i, mapping := range mappings {
+		oldSegmentID := mapping.GetTargetSegmentId()
+		current := t.meta.GetSegment(ctx, oldSegmentID)
+		if current == nil {
+			abortRegistration()
+			return nil, merr.WrapErrSegmentNotFound(oldSegmentID, "copy segment replan target is gone")
+		}
+		replacement := current.Clone()
+		replacement.ID = segmentIDStart + int64(i)
+		if err := t.meta.AddSegment(ctx, replacement); err != nil {
+			abortRegistration()
+			return nil, merr.Wrapf(err, "failed to register copy segment replan target %d", replacement.ID)
+		}
+		registered = append(registered, replacement.ID)
+		newMappings = append(newMappings, &datapb.CopySegmentIDMapping{
+			SourceSegmentId: mapping.GetSourceSegmentId(),
+			TargetSegmentId: replacement.ID,
+			PartitionId:     mapping.GetPartitionId(),
+		})
+		retired = append(retired, oldSegmentID)
+	}
+
+	replanned := &copySegmentTask{
+		tr:    timerecord.NewTimeRecorder("copy segment task"),
+		times: taskcommon.NewTimes(),
+	}
+	replanned.task.Store(&datapb.CopySegmentTask{
+		TaskId:       newTaskID,
+		JobId:        t.GetJobId(),
+		CollectionId: t.GetCollectionId(),
+		NodeId:       NullNodeID,
+		TaskVersion:  t.GetTaskVersion() + 1,
+		TaskSlot:     t.GetTaskSlot(),
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskPending,
+		IdMappings:   newMappings,
+		CreatedTs:    uint64(time.Now().UnixNano()),
+	})
+	// Commit point: from here the work is owed by the replacement.
+	if err := t.copyMeta.AddTask(ctx, replanned); err != nil {
+		abortRegistration()
+		return nil, merr.Wrapf(err, "failed to persist copy segment replan %d", newTaskID)
+	}
+	// The replacement owns the work from this point. Make the scheduler retire
+	// the old attempt after QueryTaskOnWorker returns, even if one of the cleanup
+	// writes below fails. GetState intentionally remains InProgress so the job
+	// checker does not fail a job whose replacement is healthy.
+	t.replanCommitted.Store(true)
+
+	// The old record remains the durable inventory until every abandoned target
+	// is Dropped. Failed writes leave both records in meta; the inspector derives
+	// the same superseded pair on its next round and retries this cleanup.
+	ops := lo.Map(retired, func(segmentID int64, _ int) UpdateOperator {
+		return UpdateStatusOperator(segmentID, commonpb.SegmentState_Dropped)
+	})
+	if err := t.meta.UpdateSegmentsInfo(ctx, ops...); err != nil {
+		return nil, merr.Wrap(err, "failed to drop the abandoned copy segment targets")
+	}
+
+	if err := t.copyMeta.RemoveTask(ctx, old); err != nil {
+		// The old record is still persisted AND still in the meta cache, sharing
+		// the very object the caller is about to retire in memory. Reporting
+		// success here would let that retirement be published as a task failure
+		// the checker acts on -- failing a job whose replacement is healthy. Fail
+		// the replan instead: both records now claim the work, and
+		// reconcileReplannedTasks settles the pair by attempt number on the next
+		// inspection round.
+		return nil, merr.Wrapf(err, "failed to retire copy segment task %d after replanning it as %d", old, newTaskID)
+	}
+
+	mlog.Info(ctx, "copy segment task replanned under a fresh identity",
+		WrapCopySegmentTaskLog(t,
+			mlog.Int64("replanTaskID", newTaskID),
+			mlog.Int64("attempt", replanned.GetTaskVersion()))...)
+	return replanned, nil
+}
+
+// abandonAttempt gives this attempt's work to a replacement, or settles the job
+// when the attempt cap is spent. The caller must treat the receiver as retired
+// afterwards.
+func (t *copySegmentTask) abandonAttempt(ctx context.Context, reason string) {
+	maxAttempts := Params.DataCoordCfg.CopySegmentMaxAttempts.GetAsInt64()
+	if t.GetTaskVersion()+1 >= maxAttempts {
+		t.markTaskAndJobFailed(fmt.Sprintf("%s, and the copy segment attempt cap (%d) is spent", reason, maxAttempts))
+		return
+	}
+	if _, err := t.replanUnderFreshIdentity(ctx); err != nil {
+		// The old record still owns the handoff. A replacement may already be
+		// durable, but reconcileReplannedTasks recognizes the pair and finishes
+		// cleanup instead of dispatching both attempts.
+		mlog.Warn(ctx, "failed to replan the copy segment task, retrying on a later round",
+			WrapCopySegmentTaskLog(t, mlog.Err(err))...)
+		return
+	}
+	// In-memory only -- the record is gone, so the checker never sees this and
+	// cannot mistake it for a job failure. It exists so the scheduler retires the
+	// task through its terminal path, which sends the worker drop after releasing
+	// the per-task lock.
+	retired := t.Clone().(*copySegmentTask).task.Load()
+	retired.State = datapb.CopySegmentTaskState_CopySegmentTaskFailed
+	retired.Reason = reason
+	t.task.Store(retired)
 }
 
 // QueryTaskOnWorker polls the DataNode for task execution status.
@@ -459,12 +617,11 @@ func isCopyTaskLostOnWorker(err error) bool {
 //  3. Update task state accordingly
 //
 // Failure handling:
-//   - A query RPC error is either a transient transport failure or a confirmed loss of the
-//     worker-side task; the two must be handled differently (see isCopyTaskLostOnWorker):
-//     confirmed loss resets the task to Pending for re-dispatch, transient errors keep the
-//     task InProgress so the next check round simply queries again
-//   - Re-dispatch is the only way a node restart gets retried: the scheduler only
-//     re-dispatches Pending(Init) tasks, never ones left InProgress
+//   - Any query RPC error ends the attempt: a round that produces no answer
+//     tells us nothing about the worker, so the work is rebuilt as a new task
+//     under a fresh task ID and fresh target segment IDs (see
+//     replanUnderFreshIdentity). A worker still copying under the old IDs cannot
+//     collide with the replacement, and what it writes is unreferenced.
 //   - Worker failure responses trigger immediate failure
 //   - Task failure immediately marks parent job as failed (fail-fast)
 //   - Enables quick feedback to user without waiting for timeout
@@ -487,35 +644,15 @@ func (t *copySegmentTask) QueryTaskOnWorker(cluster session.Cluster) {
 	resp, err := cluster.QueryCopySegment(nodeID, req)
 	// Handle RPC error separately to avoid nil resp dereference.
 	if err != nil {
-		if !isCopyTaskLostOnWorker(err) {
-			// Transient transport failure (network blip, RPC timeout, node briefly
-			// not ready). The worker-side task may well still be running, so keep
-			// the task InProgress and let the next check round query again.
-			// Resetting here would re-dispatch a task that is possibly still
-			// executing on a live node, starting a concurrent duplicate copy.
-			mlog.Warn(context.TODO(), "transient error querying copy segment task on datanode, will retry",
-				WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
-			return
-		}
-		// Confirmed loss: the worker-side task no longer exists (DataNode
-		// restarted/replaced, or its in-memory task manager lost the task).
-		// Leaving the task InProgress would make the scheduler poll a dead
-		// node until the job-level timeout, since only Pending tasks are
-		// re-dispatched. Reset to Pending with NullNodeID so the scheduler
-		// re-dispatches it to a live node.
-		// Re-dispatch is idempotent: target binlog paths are deterministic
-		// transforms of the source paths (same content on overwrite), and each
-		// dispatch allocates fresh buildIDs, so index files from a partial
-		// earlier attempt are never referenced by meta and are removed by GC.
-		if resetErr := t.copyMeta.UpdateTask(context.TODO(), t.GetTaskId(),
-			UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskPending),
-			UpdateCopyTaskNodeID(NullNodeID)); resetErr != nil {
-			mlog.Warn(context.TODO(), "failed to reset copy segment task to pending after worker loss",
-				WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(resetErr))...)
-			return
-		}
-		mlog.Info(context.TODO(), "reset copy segment task to pending due to worker loss, will re-dispatch",
+		mlog.Info(t.ctx, "copy segment query left the attempt unanswered, replanning",
 			WrapCopySegmentTaskLog(t, mlog.FieldNodeID(nodeID), mlog.Err(err))...)
+		// No worker drop is sent from here. This runs under the scheduler's
+		// per-task lock, and the drop is an RPC bounded only by
+		// dataCoord.requestTimeoutSeconds -- against the very node that just
+		// failed to answer, it would hold the lock for a second full timeout.
+		// abandonAttempt leaves the task in a terminal state instead, so the
+		// scheduler sends the drop after releasing the lock.
+		t.abandonAttempt(t.ctx, fmt.Sprintf("query on node %d returned no answer: %v", nodeID, err))
 		return
 	}
 
@@ -888,12 +1025,81 @@ func deriveSnapshotSourceRootURI(snapshotS3Location string, layout datapb.Snapsh
 // - Any error during sync marks both task and job as failed
 // - Ensures data integrity (no partial restore)
 // - Provides clear error messages for troubleshooting
+func validateCopySegmentResults(task CopySegmentTask, results []*datapb.CopySegmentResult) error {
+	if len(task.GetIdMappings()) == 0 {
+		return merr.WrapErrDataIntegrityMsg("copy segment task %d has no ID mappings", task.GetTaskId())
+	}
+	expected := make(map[int64]struct{}, len(task.GetIdMappings()))
+	expectedOrder := make([]int64, 0, len(task.GetIdMappings()))
+	for i, mapping := range task.GetIdMappings() {
+		if mapping == nil {
+			return merr.WrapErrDataIntegrityMsg("copy segment task %d has nil ID mapping at index %d", task.GetTaskId(), i)
+		}
+		targetID := mapping.GetTargetSegmentId()
+		if _, duplicate := expected[targetID]; duplicate {
+			return merr.WrapErrDataIntegrityMsg("copy segment task %d has duplicate target segment %d in ID mappings", task.GetTaskId(), targetID)
+		}
+		expected[targetID] = struct{}{}
+		expectedOrder = append(expectedOrder, targetID)
+	}
+
+	seen := make(map[int64]struct{}, len(results))
+	for i, result := range results {
+		if result == nil {
+			return merr.WrapErrDataIntegrityMsg("copy segment task %d returned nil segment result at index %d", task.GetTaskId(), i)
+		}
+		targetID := result.GetSegmentId()
+		if _, ok := expected[targetID]; !ok {
+			return merr.WrapErrDataIntegrityMsg("copy segment task %d returned foreign target segment %d", task.GetTaskId(), targetID)
+		}
+		if _, duplicate := seen[targetID]; duplicate {
+			return merr.WrapErrDataIntegrityMsg("copy segment task %d returned duplicate result for target segment %d", task.GetTaskId(), targetID)
+		}
+		seen[targetID] = struct{}{}
+	}
+
+	for _, targetID := range expectedOrder {
+		if _, ok := seen[targetID]; !ok {
+			return merr.WrapErrDataIntegrityMsg("copy segment task %d is missing result for target segment %d", task.GetTaskId(), targetID)
+		}
+	}
+	return nil
+}
+
+func markCopySegmentSyncFailed(ctx context.Context, task CopySegmentTask, copyMeta CopySegmentMeta, reason string) {
+	if err := copyMeta.UpdateTask(ctx, task.GetTaskId(),
+		UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskFailed),
+		UpdateCopyTaskReason(reason)); err != nil {
+		mlog.Warn(ctx, "failed to update copy segment task state to Failed",
+			mlog.FieldTaskID(task.GetTaskId()), mlog.Err(err))
+	}
+
+	job := copyMeta.GetJob(ctx, task.GetJobId())
+	if job == nil || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+		return
+	}
+	if err := copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
+		UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
+		UpdateCopyJobReason(reason)); err != nil {
+		mlog.Warn(ctx, "failed to update copy segment job state to Failed",
+			mlog.FieldJobID(task.GetJobId()), mlog.Err(err))
+	}
+}
+
 func SyncCopySegmentTask(task CopySegmentTask, resp *datapb.QueryCopySegmentResponse, copyMeta CopySegmentMeta, meta *meta) error {
 	ctx := context.TODO()
 
 	// Update task state based on response
 	switch resp.GetState() {
 	case datapb.CopySegmentTaskState_CopySegmentTaskCompleted:
+		// Validate the complete response before mutating any segment or index
+		// metadata.  A partial, duplicate, or foreign result set must not make a
+		// restore appear partially committed.
+		if err := validateCopySegmentResults(task, resp.GetSegmentResults()); err != nil {
+			markCopySegmentSyncFailed(ctx, task, copyMeta, err.Error())
+			return err
+		}
+
 		// Update binlog information for all segments
 		for _, result := range resp.GetSegmentResults() {
 			// Update binlog info and segment state to Flushed

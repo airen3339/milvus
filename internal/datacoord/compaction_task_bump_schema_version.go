@@ -184,11 +184,8 @@ func (t *bumpSchemaVersionTask) SaveTaskMeta() error {
 }
 
 func (t *bumpSchemaVersionTask) Clean() bool {
-	// Runs under the scheduler's per-task lock, handed over by Finalize. The
-	// cleaned check makes retries idempotent -- and guards any future second
-	// caller: doClean's resetSegmentCompacting must never run twice, or it
-	// could unlock inputs another compaction has legitimately re-acquired.
-	if t.GetTask().GetState() == datapb.CompactionTaskState_cleaned {
+	// Runs under the scheduler's per-task lock, handed over by Finalize.
+	if cleanupAlreadyRan(t) {
 		return true
 	}
 	return t.doClean() == nil
@@ -219,14 +216,7 @@ func (t *bumpSchemaVersionTask) processFailed() bool {
 }
 
 func (t *bumpSchemaVersionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
-	// Serialized by the scheduler's per-task lock; see task.GlobalScheduler.
-	//
-	// Bail out on any terminal state, not just cleaned. The inspector has already
-	// decided this task is finished and queued it for cleanup, so proceeding
-	// would mutate segment metadata -- clustering persists its result segments
-	// before recording their IDs on the task -- that cleanup no longer knows
-	// about, stranding those segments for good.
-	if isTerminalCompactionTaskState(t.GetTask().GetState()) {
+	if workerCallbackPreempted(t) {
 		return
 	}
 	log := mlog.With(mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
@@ -284,22 +274,10 @@ func (t *bumpSchemaVersionTask) CreateTaskOnWorker(nodeID int64, cluster session
 }
 
 func (t *bumpSchemaVersionTask) QueryTaskOnWorker(cluster session.Cluster) {
-	// Serialized by the scheduler's per-task lock; see task.GlobalScheduler.
-	//
-	// Bail out on any terminal state, not just cleaned. The inspector has already
-	// decided this task is finished and queued it for cleanup, so proceeding
-	// would mutate segment metadata -- clustering persists its result segments
-	// before recording their IDs on the task -- that cleanup no longer knows
-	// about, stranding those segments for good.
-	if isTerminalCompactionTaskState(t.GetTask().GetState()) {
+	if workerCallbackPreempted(t) {
 		return
 	}
-	// Nothing to ask before the plan has an owner. A clustering task carries
-	// NodeID 0 through its analyze phase, and any task just pushed back to
-	// pipelining still sits in the scheduler's running set for one more round --
-	// check() queries before it re-reads the state. Querying node 0 answers
-	// ErrNodeNotFound, which now abandons the attempt.
-	if t.GetTask().GetNodeID() <= 0 {
+	if noWorkerToQuery(t) {
 		return
 	}
 
@@ -464,10 +442,10 @@ func (t *bumpSchemaVersionTask) processCompleted() bool {
 
 func (t *bumpSchemaVersionTask) updateAndSaveTaskMeta(opts ...compactionTaskOpt) error {
 	// if task state is completed, cleaned, failed, timeout, then do append end time and save
-	if t.GetTask().State == datapb.CompactionTaskState_completed ||
-		t.GetTask().State == datapb.CompactionTaskState_cleaned ||
-		t.GetTask().State == datapb.CompactionTaskState_failed ||
-		t.GetTask().State == datapb.CompactionTaskState_timeout {
+	// Every terminal state stamps the end time, retrying included: it is where
+	// most attempts now end, and a record that reaches cleaned through it would
+	// otherwise be persisted with EndTime 0 forever.
+	if isTerminalCompactionTaskState(t.GetTask().State) {
 		ts := time.Now().Unix()
 		opts = append(opts, setEndTime(ts))
 	}

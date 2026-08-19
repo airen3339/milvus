@@ -31,6 +31,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	dcTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -65,6 +66,52 @@ func createTestRefreshMetaWithJobs(t *testing.T, jobs []*datapb.ExternalCollecti
 	meta, err := newExternalCollectionRefreshMeta(context.Background(), catalog)
 	assert.NoError(t, err)
 	return meta
+}
+
+func TestExternalCollectionRefreshManager_ReleaseJobTasksFencesSchedulerOwnership(t *testing.T) {
+	ctx := context.Background()
+	job := &datapb.ExternalCollectionRefreshJob{
+		JobId:        1,
+		CollectionId: 100,
+		State:        indexpb.JobState_JobStateInProgress,
+	}
+	tasks := []*datapb.ExternalCollectionRefreshTask{
+		{TaskId: 1001, JobId: 1, CollectionId: 100, State: indexpb.JobState_JobStateInProgress},
+		{TaskId: 1002, JobId: 1, CollectionId: 100, State: indexpb.JobState_JobStateInit},
+	}
+	refreshMeta := createTestRefreshMetaWithJobs(t, []*datapb.ExternalCollectionRefreshJob{job}, tasks)
+	scheduler := dcTask.NewMockGlobalScheduler(t)
+	manager := &externalCollectionRefreshManager{
+		ctx:                  ctx,
+		scheduler:            scheduler,
+		refreshMeta:          refreshMeta,
+		gcDrainingJobs:       make(map[int64]struct{}),
+		jobCallbacksInFlight: make(map[int64]int),
+	}
+
+	// Model a scheduler future that has already popped from pendingTasks. It is
+	// invisible to the scheduler maps but its manager lease still prevents GC.
+	assert.True(t, manager.beginTaskExecution(1))
+	scheduler.EXPECT().TryAbortAndRemoveTask(int64(1001)).Return(true).Once()
+	scheduler.EXPECT().TryAbortAndRemoveTask(int64(1002)).Return(true).Once()
+	assert.False(t, manager.releaseJobTasks(1))
+
+	// The fence is installed before draining: neither a stale inspector snapshot
+	// nor a late popped future may reacquire ownership.
+	lateTask := proto.Clone(tasks[1]).(*datapb.ExternalCollectionRefreshTask)
+	lateWrapper := newRefreshExternalCollectionTask(lateTask, refreshMeta, nil, nil)
+	assert.False(t, manager.enqueueTask(lateWrapper))
+	lateWrapper.beginExecution = manager.beginTaskExecution
+	lateWrapper.endExecution = manager.endTaskExecution
+	cluster := &stubCluster{}
+	lateWrapper.CreateTaskOnWorker(7, cluster)
+	assert.Equal(t, indexpb.JobState_JobStateFailed, lateWrapper.GetState())
+	assert.Nil(t, cluster.refreshReq, "a popped future arriving after the GC fence must not dispatch")
+
+	manager.endTaskExecution(1)
+	scheduler.EXPECT().TryAbortAndRemoveTask(int64(1001)).Return(true).Once()
+	scheduler.EXPECT().TryAbortAndRemoveTask(int64(1002)).Return(true).Once()
+	assert.True(t, manager.releaseJobTasks(1))
 }
 
 func publishManagerTestTasks(

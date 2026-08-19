@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/samber/lo"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -187,6 +189,12 @@ func (s *copySegmentInspector) reloadFromMeta() {
 	})
 
 	for _, job := range jobs {
+		if !s.reconcileReplannedTasks(job.GetJobId()) {
+			// A persisted replacement and its predecessor are still sharing the
+			// same source work. Do not reload either side until the predecessor's
+			// targets are Dropped and its record is retired.
+			continue
+		}
 		tasks := s.copyMeta.GetTasksByJobID(s.ctx, job.GetJobId())
 		for _, task := range tasks {
 			if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskInProgress {
@@ -196,6 +204,61 @@ func (s *copySegmentInspector) reloadFromMeta() {
 	}
 	mlog.Info(s.ctx, "copy segment inspector reloaded tasks from meta",
 		mlog.Int("jobCount", len(jobs)))
+}
+
+// reconcileReplannedTasks resolves the one pair a replan can leave behind.
+//
+// A replan persists the replacement before retiring the record it replaces, so
+// the work is claimed at every instant; a crash in that window leaves both
+// records claiming the same source segments. Keeping both would let two tasks
+// copy the same sources to different targets and both be flushed at completion,
+// duplicating the restored data. The newer attempt wins -- it is the one whose
+// targets nothing has abandoned -- and the older record is retired exactly as
+// the replan would have retired it.
+func (s *copySegmentInspector) reconcileReplannedTasks(jobID int64) bool {
+	tasks := s.copyMeta.GetTasksByJobID(s.ctx, jobID)
+	if len(tasks) < 2 {
+		return true
+	}
+
+	// Source segment IDs never move across a replan, so they identify the work
+	// that a pair of records is contending for.
+	winners := make(map[int64]CopySegmentTask, len(tasks))
+	superseded := make([]CopySegmentTask, 0)
+	for _, task := range tasks {
+		for _, mapping := range task.GetIdMappings() {
+			sourceID := mapping.GetSourceSegmentId()
+			held, contested := winners[sourceID]
+			if !contested {
+				winners[sourceID] = task
+				continue
+			}
+			if task.GetTaskVersion() > held.GetTaskVersion() {
+				winners[sourceID] = task
+				superseded = append(superseded, held)
+			} else {
+				superseded = append(superseded, task)
+			}
+		}
+	}
+
+	settled := true
+	for _, loser := range lo.UniqBy(superseded, func(t CopySegmentTask) int64 { return t.GetTaskId() }) {
+		mlog.Info(s.ctx, "retiring a copy segment task superseded by a replan",
+			WrapCopySegmentTaskLog(loser, mlog.Int64("attempt", loser.GetTaskVersion()))...)
+		if !s.processFailed(loser) {
+			// The loser is the only durable inventory of its target IDs. Keep it
+			// until every target is Dropped so the next round can retry.
+			settled = false
+			continue
+		}
+		if err := s.copyMeta.RemoveTask(s.ctx, loser.GetTaskId()); err != nil {
+			settled = false
+			mlog.Warn(s.ctx, "failed to retire a superseded copy segment task",
+				WrapCopySegmentTaskLog(loser, mlog.Err(err))...)
+		}
+	}
+	return settled
 }
 
 // inspect runs a single inspection cycle to process all pending and failed tasks.
@@ -220,6 +283,16 @@ func (s *copySegmentInspector) inspect() {
 	})
 
 	for _, job := range jobs {
+		// Before acting on any task, settle a replan that did not finish handing
+		// over. A crash is not the only way to leave the pair behind -- a replan
+		// whose retirement write failed leaves it too, with the process still
+		// running -- so this belongs on the periodic round, not only in recovery.
+		if !s.reconcileReplannedTasks(job.GetJobId()) {
+			// A replacement stays undispatchable while its predecessor remains
+			// the cleanup inventory. Otherwise a transient target-state write
+			// failure could leave both attempts live.
+			continue
+		}
 		tasks := s.copyMeta.GetTasksByJobID(s.ctx, job.GetJobId())
 		for _, task := range tasks {
 			switch task.GetState() {
@@ -270,9 +343,11 @@ func (s *copySegmentInspector) processPending(task CopySegmentTask) {
 // - Dropping ensures consistent state and prevents data corruption
 //
 // Error handling:
-// - Logs warnings if drop fails but continues processing other segments
-// - Failed drops will be retried on next inspection cycle
-func (s *copySegmentInspector) processFailed(task CopySegmentTask) {
+//   - Logs warnings if drop fails but continues processing other segments
+//   - Returns false if any target still needs cleanup; retained task records make
+//     those failures retryable on the next inspection cycle
+func (s *copySegmentInspector) processFailed(task CopySegmentTask) bool {
+	cleaned := true
 	// Drop target segments if copy failed
 	for _, mapping := range task.GetIdMappings() {
 		targetSegID := mapping.GetTargetSegmentId()
@@ -284,6 +359,7 @@ func (s *copySegmentInspector) processFailed(task CopySegmentTask) {
 		op := UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped)
 		err := s.meta.UpdateSegmentsInfo(s.ctx, op)
 		if err != nil {
+			cleaned = false
 			mlog.Warn(s.ctx, "failed to drop target segment after copy task failed",
 				WrapCopySegmentTaskLog(task, mlog.Int64("segmentID", targetSegID), mlog.Err(err))...)
 		} else {
@@ -291,4 +367,5 @@ func (s *copySegmentInspector) processFailed(task CopySegmentTask) {
 				WrapCopySegmentTaskLog(task, mlog.Int64("segmentID", targetSegID))...)
 		}
 	}
+	return cleaned
 }

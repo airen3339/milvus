@@ -45,6 +45,8 @@ type rootCoordAllocator struct {
 	mixCoord types.MixCoord
 }
 
+const allocatorRPCTimeout = 5 * time.Second
+
 // NewRootCoordAllocator gets an allocator from RootCoord
 func NewRootCoordAllocator(mixCoord types.MixCoord) Allocator {
 	return &rootCoordAllocator{
@@ -55,11 +57,10 @@ func NewRootCoordAllocator(mixCoord types.MixCoord) Allocator {
 // AllocTimestamp allocates a Timestamp
 // invoking RootCoord `AllocTimestamp`
 func (alloc *rootCoordAllocator) AllocTimestamp(ctx context.Context) (typeutil.Timestamp, error) {
-	// Bound the RPC here, at the source, so no caller can park on a hung
-	// coordinator -- several call with only a lifetime context. Deriving from
-	// the caller's context keeps its cancellation; 5s matches AllocN and is
-	// generous for an allocation a healthy coordinator answers in microseconds.
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Several background callers pass a process-lifetime context. Bound the RPC
+	// here so a hung coordinator cannot pin their scheduler or cleanup loop.
+	// Deriving from ctx preserves an earlier caller cancellation or deadline.
+	ctx, cancel := context.WithTimeout(ctx, allocatorRPCTimeout)
 	defer cancel()
 	resp, err := alloc.mixCoord.AllocTimestamp(ctx, &rootcoordpb.AllocTimestampRequest{
 		Base: commonpbutil.NewMsgBase(
@@ -76,8 +77,7 @@ func (alloc *rootCoordAllocator) AllocTimestamp(ctx context.Context) (typeutil.T
 
 // AllocID allocates an `UniqueID` from RootCoord, invoking AllocID grpc
 func (alloc *rootCoordAllocator) AllocID(ctx context.Context) (typeutil.UniqueID, error) {
-	// Same bound as AllocTimestamp, for the same reason.
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, allocatorRPCTimeout)
 	defer cancel()
 	resp, err := alloc.mixCoord.AllocID(ctx, &rootcoordpb.AllocIDRequest{
 		Base: commonpbutil.NewMsgBase(
@@ -107,7 +107,7 @@ func (alloc *rootCoordAllocator) AllocN(n int64) (typeutil.UniqueID, typeutil.Un
 		)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), allocatorRPCTimeout)
 	defer cancel()
 	resp, err := alloc.mixCoord.AllocID(ctx, &rootcoordpb.AllocIDRequest{
 		Base: commonpbutil.NewMsgBase(

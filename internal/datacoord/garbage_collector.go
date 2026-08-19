@@ -1050,6 +1050,28 @@ func (gc *garbageCollector) removeDroppedSegmentFiles(ctx context.Context, clone
 	// V3 segment data lives under the manifest base path. Segment index files still
 	// live under index file prefixes and must be deleted from recorded file keys.
 	if cloned.GetStorageVersion() == storage.StorageV3 {
+		// A V3 segment that never committed a manifest has no base path to
+		// remove, and must not be treated as a parse failure: returning an error
+		// here stops the caller before DropSegment, so the meta entry survives
+		// forever -- and while it survives, the binlog orphan scan keeps every
+		// object under it (its insert-log checker is "the segment still exists").
+		// The pair leaks permanently. This is the normal shape of a segment
+		// abandoned before it published anything: an import or restore target
+		// that was dropped mid-flight. Skip straight to the index files and let
+		// the caller retire the meta, after which the orphan scan reclaims
+		// whatever the abandoned attempt had already written.
+		if cloned.GetManifestPath() == "" {
+			log.Info(ctx, "GC V3 segment has no manifest, leaving any written objects to the orphan scan",
+				mlog.Int("indexFiles", len(indexFiles)))
+			if len(indexFiles) == 0 {
+				return nil
+			}
+			if err := gc.removeObjectFiles(ctx, indexFiles); err != nil {
+				log.Warn(ctx, "GC V3 segment remove index files failed", mlog.Err(err))
+				return err
+			}
+			return nil
+		}
 		basePath, _, err := packed.UnmarshalManifestPath(cloned.GetManifestPath())
 		if err != nil {
 			log.Warn(ctx, "GC V3 segment failed to parse manifest path",
@@ -1747,10 +1769,79 @@ func (gc *garbageCollector) recycleUnusedAnalyzeFiles(ctx context.Context, signa
 //     abandoned before it completes therefore leaves an object that no metadata
 //     ever referenced, and nothing used to delete it.
 //
-// The delete rule mirrors the orphan scan: a version meta does not know about is
+// The delete rule mirrors the orphan scan: a version with no durable owner is
 // garbage, subject to the same missingTolerance grace so an object still being
-// written is never taken. The versions cleanPartitionStats deliberately retains
-// are in meta, so they are never candidates here.
+// written is never taken. Owners are the clustering attempt that may still
+// publish the version, a PartitionStatsInfo, or a segment whose pruning version
+// points at it.
+type partitionStatsGCCandidate struct {
+	file         string
+	key          string
+	collectionID int64
+	partitionID  int64
+	vchannel     string
+	version      int64
+}
+
+func partitionStatsKey(collectionID, partitionID int64, vchannel string, version int64) string {
+	return fmt.Sprintf("%d/%d/%s/%d", collectionID, partitionID, vchannel, version)
+}
+
+// clusteringTaskOwnsPartitionStats reports whether a durable task record still
+// owns the partition-stats object keyed by its planID. Terminal attempts keep
+// ownership until Clean reaches cleaned: failed/retrying tasks can still have
+// worker output to classify, and completed tasks hand ownership to partition
+// stats/segment metadata before cleanup retires the task record.
+func clusteringTaskOwnsPartitionStats(task *datapb.CompactionTask) bool {
+	if task == nil || task.GetType() != datapb.CompactionType_ClusteringCompaction {
+		return false
+	}
+	return !isCompactionTaskCleaned(task)
+}
+
+// snapshotPartitionStatsOwners takes an ownership-consistent snapshot.
+//
+// The task record is the upstream owner: it is durable before the worker can
+// write the object, and SaveCompactionTask moves it to cleaned only after the
+// successful path has persisted the downstream PartitionStatsInfo/segment
+// owners, or the failed path has made the object reclaimable. Keep the task-meta
+// read lock while snapshotting both downstream sources. Consequently the
+// snapshot observes either the task owner or the owner it handed off to, never
+// neither. Once this snapshot finds no owner, globally unique plan IDs mean no
+// future attempt can acquire that object's key, so deletion cannot race a later
+// publication.
+func (gc *garbageCollector) snapshotPartitionStatsOwners(ctx context.Context) typeutil.Set[string] {
+	owners := typeutil.NewSet[string]()
+
+	taskMeta := gc.meta.GetCompactionTaskMeta()
+	if taskMeta != nil {
+		taskMeta.RLock()
+		defer taskMeta.RUnlock()
+		for _, tasks := range taskMeta.compactionTasks {
+			for _, task := range tasks {
+				if clusteringTaskOwnsPartitionStats(task) {
+					owners.Insert(partitionStatsKey(task.GetCollectionID(), task.GetPartitionID(),
+						task.GetChannel(), task.GetPlanID()))
+				}
+			}
+		}
+	}
+
+	if statsMeta := gc.meta.GetPartitionStatsMeta(); statsMeta != nil {
+		for _, info := range statsMeta.ListAllPartitionStatsInfos() {
+			owners.Insert(partitionStatsKey(info.GetCollectionID(), info.GetPartitionID(),
+				info.GetVChannel(), info.GetVersion()))
+		}
+	}
+	for _, segment := range gc.meta.SelectSegments(ctx, SegmentFilterFunc(func(info *SegmentInfo) bool {
+		return info.GetPartitionStatsVersion() != 0
+	})) {
+		owners.Insert(partitionStatsKey(segment.GetCollectionID(), segment.GetPartitionID(),
+			segment.GetInsertChannel(), segment.GetPartitionStatsVersion()))
+	}
+	return owners
+}
+
 func (gc *garbageCollector) recycleUnusedPartitionStatsFiles(ctx context.Context, signal <-chan gcCmd) {
 	start := time.Now()
 	logger := mlog.With(mlog.String("gcName", "recycleUnusedPartitionStatsFiles"), mlog.Time("startAt", start))
@@ -1763,29 +1854,8 @@ func (gc *garbageCollector) recycleUnusedPartitionStatsFiles(ctx context.Context
 			mlog.Duration("timeCost", time.Since(start)))
 	}()
 
-	statsKey := func(collectionID, partitionID int64, vchannel string, version int64) string {
-		return fmt.Sprintf("%d/%d/%s/%d", collectionID, partitionID, vchannel, version)
-	}
-
-	// Referenced versions come from two places and both must be honored. The
-	// partition-stats records are the primary source, but a segment carries the
-	// version it was clustered into independently, and the delegator prunes with
-	// it (see PartitionStatsVersion). A segment can outlive the record that
-	// produced it, and deleting the file a live segment still points at would
-	// silently break pruning -- so this errs toward keeping.
-	referenced := typeutil.NewSet[string]()
-	for _, info := range gc.meta.GetPartitionStatsMeta().ListAllPartitionStatsInfos() {
-		referenced.Insert(statsKey(info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel(), info.GetVersion()))
-	}
-	for _, segment := range gc.meta.SelectSegments(ctx, SegmentFilterFunc(func(info *SegmentInfo) bool {
-		return info.GetPartitionStatsVersion() != 0
-	})) {
-		referenced.Insert(statsKey(segment.GetCollectionID(), segment.GetPartitionID(),
-			segment.GetInsertChannel(), segment.GetPartitionStatsVersion()))
-	}
-
 	prefix := path.Join(gc.option.cli.RootPath(), common.PartitionStatsPath) + "/"
-	futures := make([]*conc.Future[struct{}], 0)
+	candidates := make([]partitionStatsGCCandidate, 0)
 	err := gc.option.cli.WalkWithPrefix(ctx, prefix, true, func(chunkInfo *storage.ChunkObjectInfo) bool {
 		if ctx.Err() != nil {
 			return false
@@ -1803,33 +1873,45 @@ func (gc *garbageCollector) recycleUnusedPartitionStatsFiles(ctx context.Context
 				mlog.String("filePath", chunkInfo.FilePath), mlog.Err(err))
 			return true
 		}
-		if gc.collectionGCPaused(collectionID) {
-			return true
-		}
-		if referenced.Contain(statsKey(collectionID, partitionID, vchannel, version)) {
-			return true
-		}
-
-		file := chunkInfo.FilePath
-		futures = append(futures, gc.option.removeObjectPool.Submit(func() (struct{}, error) {
-			if err := gc.option.cli.Remove(ctx, file); err != nil {
-				logger.Warn(ctx, "garbageCollector recycleUnusedPartitionStatsFiles remove file failed",
-					mlog.String("file", file), mlog.Err(err))
-				return struct{}{}, err
-			}
-			logger.Info(ctx, "garbageCollector recycleUnusedPartitionStatsFiles removed unreferenced partition stats",
-				mlog.String("file", file),
-				mlog.Int64("collectionID", collectionID),
-				mlog.Int64("partitionID", partitionID),
-				mlog.String("vchannel", vchannel),
-				mlog.Int64("version", version))
-			removed.Inc()
-			return struct{}{}, nil
-		}))
+		candidates = append(candidates, partitionStatsGCCandidate{
+			file:         chunkInfo.FilePath,
+			key:          partitionStatsKey(collectionID, partitionID, vchannel, version),
+			collectionID: collectionID,
+			partitionID:  partitionID,
+			vchannel:     vchannel,
+			version:      version,
+		})
 		return true
 	})
 	if err != nil {
 		logger.Warn(ctx, "garbageCollector recycleUnusedPartitionStatsFiles walk failed", mlog.Err(err))
+	}
+
+	// Snapshot after the walk, immediately before deciding what to delete. The
+	// ordered task -> downstream-owner snapshot closes the handoff race described
+	// in snapshotPartitionStatsOwners; taking it after the potentially slow
+	// object listing also avoids making deletion decisions from stale metadata.
+	owners := gc.snapshotPartitionStatsOwners(ctx)
+	futures := make([]*conc.Future[struct{}], 0, len(candidates))
+	for _, candidate := range candidates {
+		if gc.collectionGCPaused(candidate.collectionID) || owners.Contain(candidate.key) {
+			continue
+		}
+		futures = append(futures, gc.option.removeObjectPool.Submit(func() (struct{}, error) {
+			if err := gc.option.cli.Remove(ctx, candidate.file); err != nil {
+				logger.Warn(ctx, "garbageCollector recycleUnusedPartitionStatsFiles remove file failed",
+					mlog.String("file", candidate.file), mlog.Err(err))
+				return struct{}{}, err
+			}
+			logger.Info(ctx, "garbageCollector recycleUnusedPartitionStatsFiles removed unreferenced partition stats",
+				mlog.String("file", candidate.file),
+				mlog.Int64("collectionID", candidate.collectionID),
+				mlog.Int64("partitionID", candidate.partitionID),
+				mlog.String("vchannel", candidate.vchannel),
+				mlog.Int64("version", candidate.version))
+			removed.Inc()
+			return struct{}{}, nil
+		}))
 	}
 	if err := conc.BlockOnAll(futures...); err != nil {
 		logger.Warn(ctx, "some task failure in remove object pool", mlog.Err(err))
@@ -1842,11 +1924,11 @@ func (gc *garbageCollector) recycleUnusedPartitionStatsFiles(ctx context.Context
 func parsePartitionStatsPath(prefix, filePath string) (collectionID, partitionID int64, vchannel string, version int64, err error) {
 	rel := strings.TrimPrefix(filePath, prefix)
 	if rel == filePath {
-		return 0, 0, "", 0, merr.WrapErrParameterInvalidMsg("path %s is not under %s", filePath, prefix)
+		return 0, 0, "", 0, merr.WrapErrServiceInternalMsg("path %s is not under %s", filePath, prefix)
 	}
 	parts := strings.Split(rel, "/")
 	if len(parts) != 4 {
-		return 0, 0, "", 0, merr.WrapErrParameterInvalidMsg("unexpected partition stats path %s", filePath)
+		return 0, 0, "", 0, merr.WrapErrServiceInternalMsg("unexpected partition stats path %s", filePath)
 	}
 	if collectionID, err = strconv.ParseInt(parts[0], 10, 64); err != nil {
 		return 0, 0, "", 0, err

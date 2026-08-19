@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
@@ -174,6 +175,44 @@ func TestConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestCompactionQueueReservation(t *testing.T) {
+	reservedTask := &mixCompactionTask{}
+	reservedTask.SetTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction})
+	otherTask := &mixCompactionTask{}
+	otherTask.SetTask(&datapb.CompactionTask{PlanID: 2, Type: datapb.CompactionType_MixCompaction})
+
+	q := NewCompactionQueue(1, DefaultPrioritizer)
+	require.True(t, q.TryReserve())
+	assert.True(t, q.IsFull(), "a reserved slot is unavailable to other producers")
+	assert.ErrorIs(t, q.Enqueue(otherTask), errFull)
+
+	q.EnqueueReserved(reservedTask)
+	assert.Equal(t, 1, q.Len())
+	task, err := q.Dequeue()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, task.GetTask().GetPlanID())
+
+	require.True(t, q.TryReserve())
+	q.ReleaseReservation()
+	assert.False(t, q.IsFull())
+	assert.NoError(t, q.Enqueue(otherTask))
+}
+
+func TestCompactionQueueDequeueKeepsCapacityUntilSchedulingDecision(t *testing.T) {
+	task := &mixCompactionTask{}
+	task.SetTask(&datapb.CompactionTask{PlanID: 1, Type: datapb.CompactionType_MixCompaction})
+
+	q := NewCompactionQueue(1, DefaultPrioritizer)
+	require.NoError(t, q.Enqueue(task))
+	dequeued, err := q.DequeueAndReserve()
+	require.NoError(t, err)
+	assert.True(t, q.IsFull(), "a task under exclusion review still owns its slot")
+	assert.False(t, q.TryReserve(), "a producer cannot steal a temporarily dequeued slot")
+
+	q.EnqueueReserved(dequeued)
+	assert.Equal(t, 1, q.Len())
 }
 
 // TestCompactionQueue_SyncPrioritizer guards against re-prioritizing the whole

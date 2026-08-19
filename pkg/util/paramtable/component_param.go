@@ -5594,6 +5594,7 @@ type dataCoordConfig struct {
 	CopySegmentCheckInterval        ParamItem `refreshable:"true"`
 	CopySegmentTaskRetention        ParamItem `refreshable:"true"`
 	CopySegmentJobTimeout           ParamItem `refreshable:"true"`
+	CopySegmentMaxAttempts          ParamItem `refreshable:"true"`
 
 	ExternalCollectionCheckInterval    ParamItem `refreshable:"true"`
 	ExternalCollectionJobTimeout       ParamItem `refreshable:"true"`
@@ -5601,6 +5602,7 @@ type dataCoordConfig struct {
 	ExternalCollectionDropRatioWarn    ParamItem `refreshable:"true"` // warn if dropping more than this ratio of segments (0-1)
 	ExternalCollectionPreAllocSegments ParamItem `refreshable:"true"`
 	ExternalCollectionFilesPerTask     ParamItem `refreshable:"true"`
+	ExternalCollectionMaxRetryTimes    ParamItem `refreshable:"true"`
 
 	GracefulStopTimeout ParamItem `refreshable:"true"`
 
@@ -5613,7 +5615,7 @@ type dataCoordConfig struct {
 	StatsTaskSlotUsage                   ParamItem `refreshable:"true"`
 	AnalyzeTaskSlotUsage                 ParamItem `refreshable:"true"`
 
-	EnableSortCompaction             ParamItem `refreshable:"true"`
+	EnableSortCompaction             ParamItem `refreshable:"false"`
 	TaskCheckInterval                ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount       ParamItem `refreshable:"true"`
 	JSONStatsTriggerCount            ParamItem `refreshable:"true"`
@@ -7030,6 +7032,19 @@ if param targetScalarIndexVersion is not set, the default value is -1, which mea
 	}
 	p.CopySegmentJobTimeout.Init(base.mgr)
 
+	p.CopySegmentMaxAttempts = ParamItem{
+		Key:     "dataCoord.copySegmentMaxAttempts",
+		Version: "2.6.8",
+		Doc: `How many times one copy segment task may be attempted before its job fails.
+
+Each attempt runs under a fresh task ID and a fresh set of target segment IDs, so an
+abandoned attempt can never write where its replacement writes. Past this count the
+work is settled as failed instead of being rebuilt again.`,
+		DefaultValue: "10",
+		PanicIfEmpty: false,
+	}
+	p.CopySegmentMaxAttempts.Init(base.mgr)
+
 	p.ExternalCollectionCheckInterval = ParamItem{
 		Key:          "dataCoord.externalCollectionCheckInterval",
 		Version:      "2.6.8",
@@ -7056,6 +7071,16 @@ if param targetScalarIndexVersion is not set, the default value is -1, which mea
 		PanicIfEmpty: false,
 	}
 	p.ExternalCollectionJobRetention.Init(base.mgr)
+
+	p.ExternalCollectionMaxRetryTimes = ParamItem{
+		Key:          "dataCoord.externalCollectionMaxRetryTimes",
+		Version:      "2.6.8",
+		Doc:          "Maximum number of in-process worker create, query, or execution failures before an external collection refresh job is marked failed. Each retry replaces only the failed task and reuses its manifest, file range, and owned segments. The counter resets when DataCoord restarts.",
+		DefaultValue: "10",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.ExternalCollectionMaxRetryTimes.Init(base.mgr)
 
 	p.ExternalCollectionDropRatioWarn = ParamItem{
 		Key:          "dataCoord.externalCollectionDropRatioWarn",
@@ -7209,16 +7234,19 @@ if param targetScalarIndexVersion is not set, the default value is -1, which mea
 		Version: "2.5.0",
 		Doc: `Whether flushed and imported segments are sorted by primary key before being indexed and served.
 Sorted segments locate a primary key with binary search instead of a full scan.
-The switch gates only the creation of new sorting work: segments already published as awaiting a sort
-(and import jobs already planned with one) are still sorted after this is turned off, because sorting
-is their only path to being served. Segments flushed while it is off are served unsorted and are
-picked up for sorting again after it is re-enabled.`,
+The switch gates only the creation of new sort work: segments already published unsorted keep draining
+either way, and each import job snapshots the decision once when its tasks are planned, so its persisted
+segment plan stays authoritative across a restart or a change to this key.`,
 		FallbackKeys: []string{"dataCoord.statsTask.enable"},
 		DefaultValue: "true",
 		PanicIfEmpty: false,
 		Export:       true,
+		Forbidden:    true,
 	}
 	p.EnableSortCompaction.Init(base.mgr)
+	// The deprecated fallback is forbidden alongside the primary key, so an
+	// update cannot reach this parameter through the old name either.
+	base.mgr.ForbidUpdate("dataCoord.statsTask.enable")
 
 	p.TaskCheckInterval = ParamItem{
 		Key:          "dataCoord.taskCheckInterval",

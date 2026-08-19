@@ -53,17 +53,17 @@ type SingleCompactionPolicySuite struct {
 // dataCoord.compaction.maxAttempts. Gating the ticker on the merge switch
 // alone made triggerOneCollection unreachable and stranded those segments.
 func (s *SingleCompactionPolicySuite) TestEnableFollowsConfiguration() {
+	oldSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("true")
 	defer func() {
 		Params.Reset(Params.DataCoordCfg.EnableAutoCompaction.Key)
-		Params.Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
+		Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
 	}()
 
 	Params.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, "false")
-	Params.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "true")
 	s.True(s.singlePolicy.Enable(), "the sort half must keep its ticker with auto compaction off")
 
 	Params.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, "true")
-	Params.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
+	Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
 	s.True(s.singlePolicy.Enable(), "the merge half must keep its ticker with sort off -- and while it runs, the sweep's invisible half drains owed segments regardless of the sort switch")
 
 	// With both halves off the policy idles and owed segments wait, served
@@ -71,7 +71,6 @@ func (s *SingleCompactionPolicySuite) TestEnableFollowsConfiguration() {
 	// dataCoord.enableCompaction=false produces. Re-enabling either half
 	// resumes the drain.
 	Params.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, "false")
-	Params.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
 	s.False(s.singlePolicy.Enable())
 }
 
@@ -308,10 +307,10 @@ func (s *SingleCompactionPolicySuite) TestSegmentSortCompaction() {
 // declined, so it is not.
 func (s *SingleCompactionPolicySuite) TestSortSwitchGatesNewWorkNotOwedWork() {
 	ctx := context.Background()
-	Params.Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
+	oldSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
 	Params.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, "false")
 	defer func() {
-		Params.Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
+		Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
 		Params.Reset(Params.DataCoordCfg.EnableAutoCompaction.Key)
 	}()
 

@@ -93,7 +93,7 @@ func TestCompactionExecutor(t *testing.T) {
 		ex.mu.Lock()
 		ex.tasks[1].finishedAt = time.Now().Add(-2 * terminalTaskTTL)
 		ex.mu.Unlock()
-		ex.sweepTerminalTasks()
+		ex.sweepTerminalTasks(context.Background())
 		assert.Contains(t, ex.tasks, int64(1), "an executing task must never be swept")
 
 		// A terminal entry within the TTL still belongs to whoever may collect it.
@@ -101,14 +101,14 @@ func TestCompactionExecutor(t *testing.T) {
 		ex.tasks[1].state = datapb.CompactionTaskState_completed
 		ex.tasks[1].finishedAt = time.Now()
 		ex.mu.Unlock()
-		ex.sweepTerminalTasks()
+		ex.sweepTerminalTasks(context.Background())
 		assert.Contains(t, ex.tasks, int64(1), "a fresh terminal task is still collectable")
 
 		// Past the TTL nothing is going to collect it.
 		ex.mu.Lock()
 		ex.tasks[1].finishedAt = time.Now().Add(-2 * terminalTaskTTL)
 		ex.mu.Unlock()
-		ex.sweepTerminalTasks()
+		ex.sweepTerminalTasks(context.Background())
 		assert.NotContains(t, ex.tasks, int64(1), "an uncollected terminal task must be reclaimed")
 	})
 

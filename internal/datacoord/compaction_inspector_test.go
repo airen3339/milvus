@@ -27,6 +27,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -1300,6 +1301,16 @@ func (s *CompactionPlanHandlerSuite) TestLoadMetaDefersRecoveredTerminalSortTask
 	s.NotContains(handler.executingTasks, planID)
 	s.Require().Contains(handler.cleaningTasks, planID, "the recovered terminal task must await cleanup")
 	s.Empty(dropped, "readiness must not spend an RPC on the worker drop")
+	s.True(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
+		"recovery must rebuild the cleanup owner's claim before producers start")
+	s.ErrorIs(handler.enqueueCompaction(&datapb.CompactionTask{
+		PlanID:        2,
+		CollectionID:  collectionID,
+		Type:          datapb.CompactionType_SortCompaction,
+		State:         datapb.CompactionTaskState_pipelining,
+		InputSegments: []int64{segmentID},
+	}), merr.ErrCompactionPlanConflict,
+		"a producer must not claim inputs before recovered cleanup releases them")
 
 	// Readiness did none of the work: the task is still terminal-not-cleaned.
 	persistedTasks := realMeta.GetCompactionTasks(context.Background())
@@ -1457,6 +1468,74 @@ func (s *CompactionPlanHandlerSuite) TestEnqueueRefusesAFullQueueWithoutPersisti
 		"nothing may be persisted for a task that never reached the queue")
 	s.False(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
 		"and the inputs admission claimed must be released")
+}
+
+func (s *CompactionPlanHandlerSuite) TestConcurrentEnqueueReservesTheLastSlotBeforePersisting() {
+	ctx := context.Background()
+	realMeta, err := newMemoryMeta(s.T())
+	s.Require().NoError(err)
+	const (
+		collectionID  = int64(10)
+		firstSegment  = int64(100)
+		secondSegment = int64(101)
+	)
+	for _, segmentID := range []int64{firstSegment, secondSegment} {
+		s.Require().NoError(realMeta.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
+			ID:            segmentID,
+			CollectionID:  collectionID,
+			State:         commonpb.SegmentState_Flushed,
+			InsertChannel: "ch-1",
+		})))
+	}
+
+	Params.Save(Params.DataCoordCfg.CompactionTaskQueueCapacity.Key, "1")
+	defer Params.Reset(Params.DataCoordCfg.CompactionTaskQueueCapacity.Key)
+
+	allocationStarted := make(chan struct{})
+	releaseAllocation := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(releaseAllocation)
+		}
+	}()
+	alloc := allocator.NewMockAllocator(s.T())
+	alloc.EXPECT().AllocTimestamp(mock.Anything).RunAndReturn(func(context.Context) (uint64, error) {
+		close(allocationStarted)
+		<-releaseAllocation
+		return 1000, nil
+	}).Once()
+	handler := newCompactionInspector(ctx, realMeta, alloc, nil, nil, newOwnershipScheduler(s.T()), newMockVersionManager())
+
+	firstResult := make(chan error, 1)
+	go func() {
+		firstResult <- handler.enqueueCompaction(&datapb.CompactionTask{
+			PlanID: 1, TriggerID: 11, CollectionID: collectionID,
+			Type: datapb.CompactionType_MixCompaction, State: datapb.CompactionTaskState_pipelining,
+			Channel: "ch-1", InputSegments: []int64{firstSegment},
+		})
+	}()
+	select {
+	case <-allocationStarted:
+	case <-time.After(5 * time.Second):
+		s.FailNow("the first enqueue never reached timestamp allocation")
+	}
+
+	err = handler.enqueueCompaction(&datapb.CompactionTask{
+		PlanID: 2, TriggerID: 12, CollectionID: collectionID,
+		Type: datapb.CompactionType_MixCompaction, State: datapb.CompactionTaskState_pipelining,
+		Channel: "ch-1", InputSegments: []int64{secondSegment},
+	})
+	s.ErrorIs(err, merr.ErrServiceQuotaExceeded,
+		"the reservation must make the last slot unavailable before the first store")
+	s.Empty(realMeta.GetCompactionTasksByTriggerID(ctx, 12))
+	s.False(realMeta.GetSegment(ctx, secondSegment).isCompacting)
+
+	close(releaseAllocation)
+	released = true
+	s.Require().NoError(<-firstResult)
+	s.Len(realMeta.GetCompactionTasksByTriggerID(ctx, 11), 1)
+	s.Equal(1, handler.queueTasks.Len())
 }
 
 // loadMeta runs on the startup path and its only metastore writes erase
@@ -1675,6 +1754,7 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
 	s.handler.schedule()
 	s.handler.checkCompaction()
 	s.Equal(0, len(task.GetTask().GetResultSegments()))
+	s.Equal([]int64{101}, task.GetTask().GetTmpSegments())
 
 	// The cap is spent, so the failure settles the attempt instead of leaving it
 	// owing a rebuild -- which is what lets cleanup below run to completion.
@@ -1683,7 +1763,7 @@ func (s *CompactionPlanHandlerSuite) TestCleanClusteringCompactionCommitFail() {
 	s.Equal(1, len(s.handler.cleaningTasks))
 
 	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Once()
-	s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	s.mockMeta.EXPECT().CleanPartitionStatsInfo(mock.Anything, mock.Anything).Return(nil)
 	s.cleanFailedTasksAndWait(s.handler)
 	s.Equal(0, len(s.handler.cleaningTasks))
@@ -2007,7 +2087,7 @@ func (s *CompactionPlanHandlerSuite) TestRenewAttemptRebuildsWorkUnderFreshPlanI
 	}, "the rebuild must be on disk before the old attempt is cleaned: after that the old "+
 		"record no longer says the work is owed, and a failure would lose it")
 
-	handler.enqueueReplacement(replacement)
+	handler.reconcileReplacements()
 
 	tasks := realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID)
 	var renewed *datapb.CompactionTask
@@ -2088,11 +2168,10 @@ func (s *CompactionPlanHandlerSuite) TestCleanupIsSkippedWhenTheRebuildCannotBeB
 	s.Contains(handler.cleaningTasks, planID, "the task stays queued for another attempt")
 }
 
-// Everything that can fail runs before the old attempt is cleaned, but the queue
-// is shared: a concurrent enqueue can still take the last slot between the check
-// and the submit. That is the one failure left after the clean, and it must not
-// throw the work away -- the record stays, so the trigger keeps reporting
-// executing and the next restart resubmits it.
+// Queue capacity is transient state after the old attempt has handed its inputs
+// to a durable replacement. A full queue must not throw that work away or leave
+// the persisted record waiting for a restart: the reconciler re-derives the
+// same record from meta and retries it once capacity returns.
 func (s *CompactionPlanHandlerSuite) TestReplanKeepsItsRecordWhenTheQueueFillsUp() {
 	realMeta, err := newMemoryMeta(s.T())
 	s.Require().NoError(err)
@@ -2124,7 +2203,7 @@ func (s *CompactionPlanHandlerSuite) TestReplanKeepsItsRecordWhenTheQueueFillsUp
 	}
 	s.Require().NoError(realMeta.SaveCompactionTask(context.Background(), replacement))
 
-	handler.enqueueReplacement(replacement)
+	handler.reconcileReplacements()
 
 	tasks := realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID)
 	s.Require().Len(tasks, 1, "the work debt must survive an enqueue it lost the race for")
@@ -2132,15 +2211,100 @@ func (s *CompactionPlanHandlerSuite) TestReplanKeepsItsRecordWhenTheQueueFillsUp
 	s.Equal(commonpb.CompactionState_Executing, summaryCompactionState(context.Background(), triggerID, tasks).state,
 		"and the trigger must not report Completed for work that never ran")
 	s.False(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
-		"the inputs go back so the periodic trigger can pick them up meanwhile")
+		"the inputs stay free while the durable replacement waits for queue capacity")
+	s.Nil(handler.getCompactionTask(newPlanID), "nothing was queued while the queue was full")
+
+	_, err = handler.queueTasks.Dequeue()
+	s.Require().NoError(err, "free the occupied queue slot")
+	handler.reconcileReplacements()
+
+	s.Require().NotNil(handler.getCompactionTask(newPlanID),
+		"the next round re-derives the same record from meta and queues it")
+	s.True(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
+		"the retried replacement reclaims its inputs before entering the queue")
+}
+
+// A full queue must not block replacement construction. The task occupying the
+// only slot can itself be excluded by the retrying predecessor's channel/label;
+// waiting for capacity before cleaning then leaves both tasks in the same state
+// forever. Persisting the replacement first lets cleanup remove the exclusion,
+// after which the queued task advances and the replacement owner takes the slot.
+func (s *CompactionPlanHandlerSuite) TestReplanBreaksQueueFullCleaningExclusionCycle() {
+	realMeta, err := newMemoryMeta(s.T())
+	s.Require().NoError(err)
+	collectionID, partitionID := int64(10), int64(20)
+	segmentID, oldPlanID, newPlanID, queuedPlanID := int64(100), int64(1), int64(500), int64(600)
+	triggerID := int64(19530)
+	channel := "ch-1"
+	s.Require().NoError(realMeta.AddSegment(context.Background(), NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            segmentID,
+		CollectionID:  collectionID,
+		PartitionID:   partitionID,
+		InsertChannel: channel,
+		State:         commonpb.SegmentState_Flushed,
+		IsInvisible:   true,
+	})))
+	realMeta.SetSegmentsCompacting(context.Background(), []int64{segmentID}, true)
+	s.Require().NoError(realMeta.SaveCompactionTask(context.Background(), &datapb.CompactionTask{
+		PlanID: oldPlanID, TriggerID: triggerID, CollectionID: collectionID,
+		PartitionID: partitionID, Channel: channel,
+		Type:          datapb.CompactionType_SortCompaction,
+		State:         datapb.CompactionTaskState_retrying,
+		InputSegments: []int64{segmentID},
+	}))
+
+	Params.Save(Params.DataCoordCfg.CompactionTaskQueueCapacity.Key, "1")
+	defer Params.Reset(Params.DataCoordCfg.CompactionTaskQueueCapacity.Key)
+
+	alloc := allocator.NewMockAllocator(s.T())
+	alloc.EXPECT().AllocID(mock.Anything).Return(newPlanID, nil).Once()
+	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(10000), nil).Once()
+	scheduler := newOwnershipScheduler(s.T())
+	scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
+	handler := newCompactionInspector(context.Background(), realMeta, alloc, nil, nil, scheduler, newMockVersionManager())
+	handler.cleaningTasks[oldPlanID] = newMixCompactionTask(
+		realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID)[0],
+		alloc, realMeta, newMockVersionManager())
+
+	// A clustering task with the same label fills the only queue slot. While the
+	// predecessor remains in cleaningTasks, schedule must put it back unchanged.
+	queued := newClusteringCompactionTask(&datapb.CompactionTask{
+		PlanID: queuedPlanID, CollectionID: collectionID, PartitionID: partitionID,
+		Type: datapb.CompactionType_ClusteringCompaction, State: datapb.CompactionTaskState_pipelining,
+		Channel: channel,
+	}, nil, realMeta, nil, scheduler, newMockVersionManager())
+	s.Require().NoError(handler.queueTasks.Enqueue(queued))
+	s.Empty(handler.schedule())
+	s.Equal(1, handler.queueTasks.Len())
+
+	s.cleanFailedTasksAndWait(handler)
+	s.NotContains(handler.cleaningTasks, oldPlanID, "cleanup must complete even while the queue is full")
+	s.NotNil(lo.FindOrElse(realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID), nil,
+		func(t *datapb.CompactionTask) bool { return t.GetPlanID() == newPlanID }),
+		"the durable replacement waits for admission")
+	s.False(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
+		"cleanup hands the input back while the replacement waits")
+
+	selected := handler.schedule()
+	s.Require().Len(selected, 1, "removing the cleaning exclusion lets the queued task advance")
+	s.Equal(queuedPlanID, selected[0].GetTask().GetPlanID())
+	s.Equal(0, handler.queueTasks.Len())
+
+	handler.reconcileReplacements()
+	s.Require().NotNil(handler.getCompactionTask(newPlanID),
+		"the reconciler queues the replacement once capacity returns")
+	s.True(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
+		"the replacement reclaims its input before entering the queue")
 }
 
 // A crash between the replacement being written and the attempt it replaces
 // being cleaned leaves both on disk. Admitting the replacement then would let
 // the old attempt's cleanup release inputs the new one is already compacting,
-// and a third task could be planned on top of it -- so recovery erases the
-// replacement and lets that cleanup write a fresh one.
-func (s *CompactionPlanHandlerSuite) TestLoadMetaErasesAReplanWhosePredecessorIsNotCleaned() {
+// and a third task could be planned on top of it -- so recovery defers it: the
+// record stays exactly where it is, the predecessor's cleanup finds and reuses
+// it by its input set, and the reconciler admits it only after that cleanup
+// hands the inputs back.
+func (s *CompactionPlanHandlerSuite) TestLoadMetaDefersAReplanWhosePredecessorIsNotCleaned() {
 	realMeta, err := newMemoryMeta(s.T())
 	s.Require().NoError(err)
 	collectionID, segmentID, triggerID := int64(10), int64(100), int64(19530)
@@ -2168,34 +2332,62 @@ func (s *CompactionPlanHandlerSuite) TestLoadMetaErasesAReplanWhosePredecessorIs
 	s.Require().NoError(handler.loadMeta())
 
 	tasks := realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID)
-	s.Require().Len(tasks, 1, "the replacement that never went live is erased")
-	s.EqualValues(1, tasks[0].GetPlanID())
+	s.Require().Len(tasks, 2, "both halves of the pair survive recovery")
 	s.Contains(handler.cleaningTasks, int64(1), "the attempt it replaces still owes a cleanup")
 	s.Empty(handler.queueTasks.Len(), "and nothing was admitted on top of it")
+	s.True(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
+		"the recovered cleanup owner must retain the input claim over its deferred replacement")
+
+	handler.reconcileReplacements()
+	s.Empty(handler.queueTasks.Len(),
+		"the reconciler must keep deferring the replacement while its predecessor holds the inputs")
+
+	replacement := handler.replacementForCleanup(handler.cleaningTasks[int64(1)])
+	s.Require().NotNil(replacement)
+	s.EqualValues(2, replacement.GetPlanID(),
+		"cleanup must reuse the deferred record instead of persisting a second one")
 }
 
-// The replacement is written before the clean, so a clean that fails has to take
-// it back: the old record still says the work is owed, so the next round builds
-// another one. Cleanup can fail for reasons of its own -- clustering drops
-// partition stats from object storage, which can fail while the metastore is
-// fine -- and without this a stuck cleanup leaves one record behind per round.
-func (s *CompactionPlanHandlerSuite) TestCleanupThatFailsTakesItsReplanBack() {
+// The replacement is written before the clean. If the clean fails, both records
+// remain durable, and the next cleanup round must find the SAME replacement in
+// meta by its input set instead of persisting a second one. Dropping and
+// rebuilding would create a phantom whenever that drop also failed.
+func (s *CompactionPlanHandlerSuite) TestCleanupThatFailsReusesItsDurableReplan() {
 	oldPlanID, newPlanID, triggerID, segmentID := int64(1), int64(500), int64(19530), int64(100)
 
+	// The persisted view the reconciler and cleanup derive everything from.
+	// Successful saves land here, exactly as the real meta layer would record
+	// them; the .Once() allocator expectations below are what prove the second
+	// round reuses this record instead of building another.
+	taskMeta := &compactionTaskMeta{compactionTasks: make(map[int64]map[int64]*datapb.CompactionTask)}
+	saveToTaskMeta := func(task *datapb.CompactionTask) {
+		if taskMeta.compactionTasks[task.GetTriggerID()] == nil {
+			taskMeta.compactionTasks[task.GetTriggerID()] = make(map[int64]*datapb.CompactionTask)
+		}
+		taskMeta.compactionTasks[task.GetTriggerID()][task.GetPlanID()] = proto.Clone(task).(*datapb.CompactionTask)
+	}
+
 	mockMeta := NewMockCompactionMeta(s.T())
+	mockMeta.EXPECT().GetCompactionTaskMeta().Return(taskMeta).Maybe()
 	// The write of the replacement succeeds; the write that marks the old
-	// attempt cleaned is the one that fails.
+	// attempt cleaned fails once and succeeds on the next cleanup round.
+	cleanAttempts := 0
 	mockMeta.EXPECT().SaveCompactionTask(mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, task *datapb.CompactionTask) error {
 			if task.GetState() == datapb.CompactionTaskState_cleaned {
-				return errors.New("metastore is down for the clean")
+				cleanAttempts++
+				if cleanAttempts == 1 {
+					return errors.New("metastore is down for the clean")
+				}
 			}
+			saveToTaskMeta(task)
 			return nil
 		})
-	mockMeta.EXPECT().DropCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+	mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, []int64{segmentID}, false).Once()
+	mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.MatchedBy(func(task *datapb.CompactionTask) bool {
 		return task.GetPlanID() == newPlanID
 	})).Return(nil).Once()
-
+	mockMeta.EXPECT().CheckAndSetSegmentsCompacting(mock.Anything, []int64{segmentID}).Return(true, true).Once()
 	alloc := allocator.NewMockAllocator(s.T())
 	alloc.EXPECT().AllocID(mock.Anything).Return(newPlanID, nil).Once()
 	alloc.EXPECT().AllocN(int64(1000)).Return(int64(2000), int64(3000), nil).Once()
@@ -2203,23 +2395,118 @@ func (s *CompactionPlanHandlerSuite) TestCleanupThatFailsTakesItsReplanBack() {
 
 	scheduler := newOwnershipScheduler(s.T())
 	handler := newCompactionInspector(context.Background(), mockMeta, alloc, nil, nil, scheduler, newMockVersionManager())
-	handler.cleaningTasks[oldPlanID] = newMixCompactionTask(&datapb.CompactionTask{
+	oldRecord := &datapb.CompactionTask{
 		PlanID: oldPlanID, TriggerID: triggerID,
 		Type:                   datapb.CompactionType_SortCompaction,
 		State:                  datapb.CompactionTaskState_retrying,
 		InputSegments:          []int64{segmentID},
 		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 1000, End: 2000},
-	}, alloc, mockMeta, newMockVersionManager())
+	}
+	saveToTaskMeta(oldRecord)
+	handler.cleaningTasks[oldPlanID] = newMixCompactionTask(oldRecord, alloc, mockMeta, newMockVersionManager())
 
 	s.cleanFailedTasksAndWait(handler)
-
 	s.Contains(handler.cleaningTasks, oldPlanID, "the task stays queued for another attempt")
+	s.Require().NotNil(taskMeta.compactionTasks[triggerID][newPlanID],
+		"the durable replacement written before the failed clean is still on record")
+
+	handler.reconcileReplacements()
+	s.Nil(handler.getCompactionTask(newPlanID),
+		"the reconciler must not admit the replacement while its predecessor still owes its cleanup")
+
+	s.cleanFailedTasksAndWait(handler)
+	s.NotContains(handler.cleaningTasks, oldPlanID)
+	s.Equal(2, cleanAttempts, "the second round retried the clean instead of rebuilding the replacement")
+
+	handler.reconcileReplacements()
+	s.Require().NotNil(handler.getCompactionTask(newPlanID),
+		"once the predecessor is cleaned, the reconciler queues the reused replacement")
 }
 
-// A replan that loses its inputs between cleanup releasing them and the enqueue
-// has nothing left to do -- the task that took them does the work. Its record
-// must go, or it sits at pipelining and the trigger reports executing forever.
+// A replan that loses its inputs between cleanup releasing them and its own
+// admission has nothing left to do -- the task that took them does the work.
+// Once that winner is VISIBLE in meta, the loser's record must go, or it sits
+// at pipelining and the trigger reports executing forever.
 func (s *CompactionPlanHandlerSuite) TestReplanErasesItsRecordWhenTheInputsAreTaken() {
+	realMeta, err := newMemoryMeta(s.T())
+	s.Require().NoError(err)
+	collectionID, segmentID, newPlanID, winnerPlanID, triggerID := int64(10), int64(100), int64(500), int64(600), int64(19530)
+	s.Require().NoError(realMeta.AddSegment(context.Background(), NewSegmentInfo(&datapb.SegmentInfo{
+		ID:           segmentID,
+		CollectionID: collectionID,
+		State:        commonpb.SegmentState_Flushed,
+	})))
+	// Someone else claimed the inputs first, and its record is on disk.
+	realMeta.SetSegmentsCompacting(context.Background(), []int64{segmentID}, true)
+	s.Require().NoError(realMeta.SaveCompactionTask(context.Background(), &datapb.CompactionTask{
+		PlanID: winnerPlanID, TriggerID: triggerID + 1, CollectionID: collectionID,
+		Type:          datapb.CompactionType_MixCompaction,
+		State:         datapb.CompactionTaskState_executing,
+		InputSegments: []int64{segmentID},
+	}))
+
+	replacement := &datapb.CompactionTask{
+		PlanID: newPlanID, TriggerID: triggerID, CollectionID: collectionID,
+		Type:          datapb.CompactionType_SortCompaction,
+		State:         datapb.CompactionTaskState_pipelining,
+		Channel:       "ch-1",
+		InputSegments: []int64{segmentID},
+		RetryTimes:    1,
+	}
+	s.Require().NoError(realMeta.SaveCompactionTask(context.Background(), replacement))
+
+	scheduler := newOwnershipScheduler(s.T())
+	handler := newCompactionInspector(context.Background(), realMeta, nil, nil, nil, scheduler, newMockVersionManager())
+	// The winner is live in the runtime too; only the loser is unowned.
+	handler.executingTasks[winnerPlanID] = newMixCompactionTask(
+		realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID+1)[0],
+		nil, realMeta, newMockVersionManager())
+	handler.reconcileReplacements()
+
+	s.Empty(realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID),
+		"a replan whose inputs a visible task owns leaves no record behind")
+	s.Zero(handler.queueTasks.Len())
+	s.True(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
+		"and it must not release inputs it never owned")
+}
+
+// Unlike a conflict, an admission verdict about the inputs themselves is
+// decisive: a replan whose input segments no longer exist can never run, no
+// matter how many rounds retry it. Its record must go, or it sits at
+// pipelining and the trigger reports executing forever.
+func (s *CompactionPlanHandlerSuite) TestReplanErasesItsRecordWhenTheInputsAreGone() {
+	realMeta, err := newMemoryMeta(s.T())
+	s.Require().NoError(err)
+	// The input segment is not in meta at all -- dropped and GC'd.
+	segmentID, newPlanID, triggerID := int64(100), int64(500), int64(19530)
+
+	replacement := &datapb.CompactionTask{
+		PlanID: newPlanID, TriggerID: triggerID, CollectionID: 10,
+		Type:          datapb.CompactionType_SortCompaction,
+		State:         datapb.CompactionTaskState_pipelining,
+		Channel:       "ch-1",
+		InputSegments: []int64{segmentID},
+		RetryTimes:    1,
+	}
+	s.Require().NoError(realMeta.SaveCompactionTask(context.Background(), replacement))
+
+	scheduler := newOwnershipScheduler(s.T())
+	handler := newCompactionInspector(context.Background(), realMeta, nil, nil, nil, scheduler, newMockVersionManager())
+	handler.reconcileReplacements()
+
+	s.Empty(realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID),
+		"a replan whose inputs are gone leaves no record behind")
+	s.Zero(handler.queueTasks.Len())
+}
+
+// The converse of the erase above: a bare admission conflict with NO winner
+// visible in meta is not proof the work moved on. It is either the
+// predecessor's clean between its durable cleaned-write and its in-memory flag
+// release, or an enqueueCompaction that claimed the inputs but has not
+// persisted its record yet -- and that claimant can still fail its own enqueue
+// and release everything. Erasing on the conflict alone would lose the work,
+// so the record must survive the round and be retried.
+func (s *CompactionPlanHandlerSuite) TestReplanSurvivesAConflictWithNoVisibleWinner() {
 	realMeta, err := newMemoryMeta(s.T())
 	s.Require().NoError(err)
 	collectionID, segmentID, newPlanID, triggerID := int64(10), int64(100), int64(500), int64(19530)
@@ -2228,7 +2515,7 @@ func (s *CompactionPlanHandlerSuite) TestReplanErasesItsRecordWhenTheInputsAreTa
 		CollectionID: collectionID,
 		State:        commonpb.SegmentState_Flushed,
 	})))
-	// Someone else claimed them first.
+	// The flags are held, but no record in meta says by whom.
 	realMeta.SetSegmentsCompacting(context.Background(), []int64{segmentID}, true)
 
 	replacement := &datapb.CompactionTask{
@@ -2243,13 +2530,65 @@ func (s *CompactionPlanHandlerSuite) TestReplanErasesItsRecordWhenTheInputsAreTa
 
 	scheduler := newOwnershipScheduler(s.T())
 	handler := newCompactionInspector(context.Background(), realMeta, nil, nil, nil, scheduler, newMockVersionManager())
-	handler.enqueueReplacement(replacement)
+	handler.reconcileReplacements()
 
-	s.Empty(realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID),
-		"a replan that cannot claim its inputs leaves no record behind")
+	tasks := realMeta.GetCompactionTasksByTriggerID(context.Background(), triggerID)
+	s.Require().Len(tasks, 1, "the record must survive a conflict no meta record accounts for")
+	s.Equal(datapb.CompactionTaskState_pipelining, tasks[0].GetState())
 	s.Zero(handler.queueTasks.Len())
-	s.True(realMeta.GetSegment(context.Background(), segmentID).isCompacting,
-		"and it must not release inputs it never owned")
+
+	// The invisible claimant turned out to be transient: the flags come back.
+	realMeta.SetSegmentsCompacting(context.Background(), []int64{segmentID}, false)
+	handler.reconcileReplacements()
+	s.Require().NotNil(handler.getCompactionTask(newPlanID),
+		"the surviving record is admitted once the transient claim resolves")
+	s.True(realMeta.GetSegment(context.Background(), segmentID).isCompacting)
+}
+
+// A failed erase must not strand the record: the next round re-derives the same
+// facts -- the winner is still visible in meta -- and retries the same drop.
+// There is no state to carry between the rounds, so there is none to lose.
+func (s *CompactionPlanHandlerSuite) TestReplanEraseIsRetriedAcrossRounds() {
+	winner := &datapb.CompactionTask{
+		PlanID:        600,
+		TriggerID:     19531,
+		CollectionID:  10,
+		Type:          datapb.CompactionType_MixCompaction,
+		State:         datapb.CompactionTaskState_executing,
+		InputSegments: []int64{100},
+	}
+	replacement := &datapb.CompactionTask{
+		PlanID:        500,
+		TriggerID:     19530,
+		CollectionID:  10,
+		Type:          datapb.CompactionType_SortCompaction,
+		State:         datapb.CompactionTaskState_pipelining,
+		InputSegments: []int64{100},
+		RetryTimes:    1,
+	}
+	taskMeta := &compactionTaskMeta{compactionTasks: map[int64]map[int64]*datapb.CompactionTask{
+		winner.GetTriggerID():      {winner.GetPlanID(): winner},
+		replacement.GetTriggerID(): {replacement.GetPlanID(): replacement},
+	}}
+
+	meta := NewMockCompactionMeta(s.T())
+	meta.EXPECT().GetCompactionTaskMeta().Return(taskMeta)
+	// No admission expectations: a visible winner settles the record's fate
+	// before any claim is attempted.
+	meta.EXPECT().DropCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+		return task.GetPlanID() == replacement.GetPlanID()
+	})).Return(errors.New("etcd unavailable")).Once()
+	meta.EXPECT().DropCompactionTask(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+		return task.GetPlanID() == replacement.GetPlanID()
+	})).Return(nil).Once()
+
+	scheduler := newOwnershipScheduler(s.T())
+	handler := newCompactionInspector(context.Background(), meta, nil, nil, nil, scheduler, newMockVersionManager())
+
+	handler.reconcileReplacements()
+	handler.reconcileReplacements()
+
+	s.Zero(handler.queueTasks.Len(), "an outraced replan is never admitted")
 }
 
 // The cap is enforced where the attempt ends, not where it is rebuilt:

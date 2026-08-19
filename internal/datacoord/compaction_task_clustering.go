@@ -112,14 +112,7 @@ func (t *clusteringCompactionTask) failOnError(err error) {
 }
 
 func (t *clusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
-	// Serialized by the scheduler's per-task lock; see task.GlobalScheduler.
-	//
-	// Bail out on any terminal state, not just cleaned. The inspector has already
-	// decided this task is finished and queued it for cleanup, so proceeding
-	// would mutate segment metadata -- clustering persists its result segments
-	// before recording their IDs on the task -- that cleanup no longer knows
-	// about, stranding those segments for good.
-	if isTerminalCompactionTaskState(t.GetTask().GetState()) {
+	if workerCallbackPreempted(t) {
 		return
 	}
 	var err error
@@ -146,14 +139,7 @@ func (t *clusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 }
 
 func (t *clusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
-	// Serialized by the scheduler's per-task lock; see task.GlobalScheduler.
-	//
-	// Bail out on any terminal state, not just cleaned. The inspector has already
-	// decided this task is finished and queued it for cleanup, so proceeding
-	// would mutate segment metadata -- clustering persists its result segments
-	// before recording their IDs on the task -- that cleanup no longer knows
-	// about, stranding those segments for good.
-	if isTerminalCompactionTaskState(t.GetTask().GetState()) {
+	if workerCallbackPreempted(t) {
 		return
 	}
 	// If task is in analyzing state, skip querying the DataNode — the compaction has not been
@@ -164,12 +150,7 @@ func (t *clusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 		return
 	}
 
-	// Nothing to ask before the plan has an owner. A clustering task carries
-	// NodeID 0 through its analyze phase, and any task just pushed back to
-	// pipelining still sits in the scheduler's running set for one more round --
-	// check() queries before it re-reads the state. Querying node 0 answers
-	// ErrNodeNotFound, which now abandons the attempt.
-	if t.GetTask().GetNodeID() <= 0 {
+	if noWorkerToQuery(t) {
 		return
 	}
 
@@ -234,6 +215,19 @@ func (t *clusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 
+		// Persist ownership of every output ID before CompleteCompactionMutation
+		// can publish any of those segments. TmpSegments is the durable cleanup
+		// inventory for the direct compaction outputs: if the mutation partially
+		// succeeds, its following task-state save fails, or DataCoord restarts in
+		// either window, cleanup can still find and drop everything this attempt
+		// may have created. A failed ownership write must stop before the segment
+		// mutation; otherwise the old task record would have no way to name its
+		// output.
+		if err = t.updateAndSaveTaskMeta(setTmpSegments(resultSegmentIDs)); err != nil {
+			mlog.Warn(context.TODO(), "persist clustering compaction output ownership failed", mlog.Err(err))
+			return
+		}
+
 		var metricMutation *segMetricMutation
 		_, metricMutation, err = t.meta.CompleteCompactionMutation(context.TODO(), t.GetTask(), t.result)
 		if err != nil {
@@ -241,7 +235,7 @@ func (t *clusteringCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 		metricMutation.commit()
-		err = t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_meta_saved), setTmpSegments(resultSegmentIDs))
+		err = t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_meta_saved))
 		if err != nil {
 			mlog.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
 			return
@@ -374,11 +368,8 @@ func (t *clusteringCompactionTask) processState(ctx context.Context) error {
 }
 
 func (t *clusteringCompactionTask) Clean() bool {
-	// Runs under the scheduler's per-task lock, handed over by Finalize. The
-	// cleaned check makes retries idempotent -- and guards any future second
-	// caller: doClean's resetSegmentCompacting must never run twice, or it
-	// could unlock inputs another compaction has legitimately re-acquired.
-	if t.GetTask().GetState() == datapb.CompactionTaskState_cleaned {
+	// Runs under the scheduler's per-task lock, handed over by Finalize.
+	if cleanupAlreadyRan(t) {
 		return true
 	}
 	mlog.Info(context.TODO(), "clean task", mlog.Int64("planID", t.GetTask().GetPlanID()), mlog.String("type", t.GetTask().GetType().String()))
@@ -498,8 +489,13 @@ func (t *clusteringCompactionTask) processStats() error {
 			return nil
 		}
 
-		task := t.ShadowClone(setResultSegments(resultSegments))
-		err := t.saveTaskMeta(task)
+		// Stats/sort output segments already exist by the time GetCompactionTo
+		// returns them. Make them part of this attempt's in-memory and durable
+		// cleanup inventory before touching the partition-stats object. Using the
+		// normal update path matters: a later regeneration failure is converted to
+		// retrying by failOnError, which clones the in-memory task; a raw catalog
+		// save here would be overwritten by that failure save and lose the IDs.
+		err := t.updateAndSaveTaskMeta(setResultSegments(resultSegments))
 		if err != nil {
 			return merr.WrapErrClusteringCompactionMetaError("setResultSegments", err)
 		}
@@ -886,10 +882,10 @@ func (t *clusteringCompactionTask) ShadowClone(opts ...compactionTaskOpt) *datap
 
 func (t *clusteringCompactionTask) updateAndSaveTaskMeta(opts ...compactionTaskOpt) error {
 	// if task state is completed, cleaned, failed, timeout, then do append end time and save
-	if t.GetTask().State == datapb.CompactionTaskState_completed ||
-		t.GetTask().State == datapb.CompactionTaskState_cleaned ||
-		t.GetTask().State == datapb.CompactionTaskState_failed ||
-		t.GetTask().State == datapb.CompactionTaskState_timeout {
+	// Every terminal state stamps the end time, retrying included: it is where
+	// most attempts now end, and a record that reaches cleaned through it would
+	// otherwise be persisted with EndTime 0 forever.
+	if isTerminalCompactionTaskState(t.GetTask().State) {
 		ts := time.Now().Unix()
 		opts = append(opts, setEndTime(ts))
 	}

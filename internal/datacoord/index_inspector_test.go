@@ -316,10 +316,10 @@ func TestIndexInspector_isExternalCollection(t *testing.T) {
 
 func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 	paramtable.Init()
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key, "true")
+	oldSort := paramtable.Get().DataCoordCfg.EnableSortCompaction.SwapTempValue("true")
 	paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableCompaction.Key, "true")
 	defer func() {
-		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key)
+		paramtable.Get().DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
 		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.EnableCompaction.Key)
 	}()
 
@@ -386,8 +386,8 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 		// a sort (the sweep drains it regardless of the switch), and the sorted
 		// replacement is what gets indexed. Indexing the original here would be
 		// wasted work racing that sort.
-		paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key, "false")
-		defer paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key, "true")
+		oldSort := paramtable.Get().DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
+		defer paramtable.Get().DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
 
 		m.collections.Insert(3, &collectionInfo{
 			ID: 3,
@@ -397,12 +397,21 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 				},
 			},
 		})
+		m.indexMeta.indexes[3] = map[UniqueID]*model.Index{
+			7: {
+				CollectionID: 3,
+				FieldID:      100,
+				IndexID:      7,
+				IndexName:    indexName,
+			},
+		}
 		segment := &SegmentInfo{
 			SegmentInfo: &datapb.SegmentInfo{
 				ID:           4,
 				CollectionID: 3,
 				State:        commonpb.SegmentState_Flushed,
 				IsSorted:     false,
+				IsImporting:  true,
 				IsInvisible:  true,
 			},
 		}
@@ -412,6 +421,47 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 		assert.NoError(t, err)
 		assert.True(t, m.indexMeta.IsUnIndexedSegment(3, 4),
 			"no index may be created for a segment whose sort is still owed")
+	})
+
+	t.Run("no-sort import origin remains indexable after restart with sort enabled", func(t *testing.T) {
+		// This task was planned while sort compaction was disabled. IsImporting
+		// keeps it unpublished until commit, while IsInvisible=false persists
+		// that the origin itself (rather than a sorted replacement) is the
+		// index target. A different startup config must not reinterpret it.
+		m.collections.Insert(2, &collectionInfo{
+			ID: 2,
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{
+					{Name: "id", FieldID: 101, DataType: schemapb.DataType_Int64},
+				},
+			},
+		})
+		segment := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:           6,
+				CollectionID: 2,
+				State:        commonpb.SegmentState_Flushed,
+				IsImporting:  true,
+				IsInvisible:  false,
+				IsSorted:     false,
+				Binlogs:      []*datapb.FieldBinlog{{FieldID: 101}},
+			},
+		}
+		m.segments.SetSegment(segment.GetID(), segment)
+
+		handler.EXPECT().GetCollection(mock.Anything, int64(2)).Return(&collectionInfo{
+			ID: 2,
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{{Name: "id", FieldID: 101, DataType: schemapb.DataType_Int64}},
+			},
+		}, nil).Once()
+		alloc.EXPECT().AllocID(mock.Anything).Return(int64(12344), nil).Once()
+		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+		scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
+
+		err := inspector.createIndexesForSegment(ctx, segment)
+		assert.NoError(t, err)
+		assert.False(t, m.indexMeta.IsUnIndexedSegment(2, 6))
 	})
 
 	t.Run("external unsorted segment is not skipped", func(t *testing.T) {
@@ -442,10 +492,10 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 			Schema: &schemapb.CollectionSchema{
 				Fields: []*schemapb.FieldSchema{{Name: "id", FieldID: 101, DataType: schemapb.DataType_Int64, ExternalField: "id"}},
 			},
-		}, nil).Maybe()
-		alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil)
-		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
-		scheduler.EXPECT().Enqueue(mock.Anything).Return()
+		}, nil).Once()
+		alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil).Once()
+		catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
+		scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
 
 		err := inspector.createIndexesForSegment(ctx, segment)
 		assert.NoError(t, err)
@@ -517,8 +567,8 @@ func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 
 func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 	paramtable.Init()
-	paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key, "false")
-	defer paramtable.Get().Reset(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key)
+	oldSort := paramtable.Get().DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
+	defer paramtable.Get().DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
