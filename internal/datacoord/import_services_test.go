@@ -19,15 +19,19 @@ package datacoord
 import (
 	"context"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
@@ -40,6 +44,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -327,6 +333,160 @@ func (s *ImportServicesSuite) TestImportV2_SuccessReturnsJobID() {
 	s.NotNil(resp)
 	s.Equal(int32(0), resp.GetStatus().GetCode())
 	s.Equal("1000", resp.GetJobID())
+}
+
+// importV2RequestFilePath is the single file newImportV2IdempotentRequest asks to
+// import. A duplicate hit is only honored when the original job covers the same files.
+const importV2RequestFilePath = "/test/file.json"
+
+// newDuplicatedImportBroadcastResult builds the result the broadcaster returns on an
+// idempotency-key hit: no append results, plus the original broadcast message, which
+// carries the original jobID and the files that job was created from.
+func newDuplicatedImportBroadcastResult(originalJobID int64, originalPaths ...string) *types.BroadcastAppendResult {
+	duplicated := message.NewImportMessageBuilderV1().
+		WithHeader(&message.ImportMessageHeader{}).
+		WithBody(&msgpb.ImportMsg{
+			JobID: originalJobID,
+			Files: lo.Map(originalPaths, func(path string, _ int) *msgpb.ImportFile {
+				return &msgpb.ImportFile{Paths: []string{path}}
+			}),
+		}).
+		WithIdempotencyKey("import/100/run-1").
+		WithBroadcast([]string{"v1"}).
+		MustBuildBroadcast()
+	return &types.BroadcastAppendResult{
+		BroadcastID: 12345,
+		Duplicated:  duplicated,
+	}
+}
+
+// setupImportV2DuplicateBroadcast wires the mocks ImportV2 needs so that the broadcast
+// comes back deduplicated, and returns the server under test together with the
+// broadcast mock, so a caller can inspect the message that was actually broadcast.
+// importMeta is supplied by the caller so it can decide whether the original job still
+// exists.
+func (s *ImportServicesSuite) setupImportV2DuplicateBroadcast(importMeta ImportMeta, originalJobID int64, originalPaths ...string) (*Server, *mockBroadcastAPIImpl) {
+	mockBalancerInst := &mockBalancerImpl{}
+	mockBalance := mockey.Mock(balance.GetWithContext).To(func(ctx context.Context) (balancer.Balancer, error) {
+		return mockBalancerInst, nil
+	}).Build()
+	s.T().Cleanup(func() { mockBalance.UnPatch() })
+
+	mockAssignment := mockey.Mock((*mockBalancerImpl).GetLatestChannelAssignment).To(
+		func(_ *mockBalancerImpl) (*channel.WatchChannelAssignmentsCallbackParam, error) {
+			return &channel.WatchChannelAssignmentsCallbackParam{
+				ReplicateConfiguration: nil,
+			}, nil
+		}).Build()
+	s.T().Cleanup(func() { mockAssignment.UnPatch() })
+
+	mockBroadcastAPI := newMockBroadcastAPIImpl()
+	mockBroadcastAPI.broadcastResult = newDuplicatedImportBroadcastResult(originalJobID, originalPaths...)
+	mockBroadcast := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(
+		func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
+			return mockBroadcastAPI, nil
+		}).Build()
+	s.T().Cleanup(func() { mockBroadcast.UnPatch() })
+
+	mockBroker := broker.NewMockBroker(s.T())
+	mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{
+		DbName:         "test_db",
+		CollectionName: "test_collection",
+	}, nil).Times(2)
+
+	server := &Server{
+		importMeta: importMeta,
+		broker:     mockBroker,
+	}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+
+	mockAllocator := allocator.NewMockAllocator(s.T())
+	mockAllocator.EXPECT().AllocN(mock.Anything).Return(int64(1000), int64(1001), nil)
+	server.allocator = mockAllocator
+	return server, mockBroadcastAPI
+}
+
+func newImportV2IdempotentRequest() *internalpb.ImportRequestInternal {
+	return &internalpb.ImportRequestInternal{
+		CollectionID:   100,
+		CollectionName: "test_collection",
+		PartitionIDs:   []int64{1},
+		ChannelNames:   []string{"v1"},
+		Schema: &schemapb.CollectionSchema{
+			Name:   "test_collection",
+			DbName: "test_db",
+		},
+		Files: []*internalpb.ImportFile{
+			{Id: 1, Paths: []string{importV2RequestFilePath}},
+		},
+		Options: []*commonpb.KeyValuePair{
+			{Key: "timeout", Value: "300s"},
+		},
+	}
+}
+
+// newImportV2IdempotentContext carries the client key the way a real call does:
+// in the gRPC incoming metadata, not in the request body.
+func newImportV2IdempotentContext(key string) context.Context {
+	return metadata.NewIncomingContext(context.Background(),
+		metadata.Pairs(util.HeaderIdempotencyKey, key))
+}
+
+// A retry whose idempotency key still resolves must get the ORIGINAL jobID back,
+// not the freshly allocated one (1000 here, which stays unused).
+func (s *ImportServicesSuite) TestImportV2_DuplicateReturnsOriginalJobID() {
+	ctx := newImportV2IdempotentContext("run-1")
+
+	importMeta := NewMockImportMeta(s.T())
+
+	server, _ := s.setupImportV2DuplicateBroadcast(importMeta, 4242, importV2RequestFilePath)
+
+	resp, err := server.ImportV2(ctx, newImportV2IdempotentRequest())
+
+	s.NoError(err)
+	s.NotNil(resp)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+	s.Equal("4242", resp.GetJobID())
+}
+
+// A duplicate is reported by an explicit flag, never by a non-zero jobID, so a
+// duplicated broadcast carrying jobID 0 must still take the duplicate branch and let
+// the job-existence check decide — not fall through to the freshly allocated 1000.
+func (s *ImportServicesSuite) TestImportV2_DuplicateWithZeroJobIDStaysDuplicate() {
+	ctx := newImportV2IdempotentContext("run-1")
+
+	importMeta := NewMockImportMeta(s.T())
+
+	server, _ := s.setupImportV2DuplicateBroadcast(importMeta, 0, importV2RequestFilePath)
+
+	resp, err := server.ImportV2(ctx, newImportV2IdempotentRequest())
+
+	s.NoError(err)
+	s.NotNil(resp)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+	s.NotEqual("1000", resp.GetJobID())
+	s.Equal("0", resp.GetJobID())
+}
+
+func (s *ImportServicesSuite) TestImportV2_ForwardsIdempotencyKeyUnmodifiedAtTheLimit() {
+	importMeta := NewMockImportMeta(s.T())
+
+	server, broadcastAPI := s.setupImportV2DuplicateBroadcast(importMeta, 4242, importV2RequestFilePath)
+
+	limit := paramtable.Get().StreamingCfg.IdempotencyMaxKeyLength.GetAsInt()
+	s.Equal(256, limit, "this test asserts the boundary of the DEFAULT limit, the one advertised to clients")
+	atLimit := strings.Repeat("k", limit)
+
+	ctx := newImportV2IdempotentContext(atLimit)
+	resp, err := server.ImportV2(ctx, newImportV2IdempotentRequest())
+
+	s.NoError(err)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+
+	s.Require().NotNil(broadcastAPI.capturedMsg)
+	forwarded := message.IdempotencyKeyOf(broadcastAPI.capturedMsg)
+	s.Equal(atLimit, forwarded)
+	s.LessOrEqual(len(forwarded), limit, "DataCoord inflated the key past the bound the broadcaster enforces")
 }
 
 func (s *ImportServicesSuite) TestImportV2_UsesDefaultDbNameWhenEmpty() {
@@ -887,3 +1047,47 @@ func (s *ImportServicesSuite) TestCreateImportJobFromAck_L0ImportEnabledCreatesP
 }
 
 // Helper types are defined in import_callbacks_test.go (mockBalancerImpl, mockBroadcastAPIImpl, newMockBroadcastAPIImpl)
+
+// The job-count limit must not stand between a retry and its original job. While the
+// original job is still executing it is itself counted against
+// dataCoord.import.maxImportJobNum, so checking that limit before the idempotency
+// lookup would reject exactly the retry the key exists to serve, and the client would
+// never learn the original jobID. The limit is therefore handed to the broadcaster as
+// an admission callback, which only a non-deduplicated broadcast reaches: importMeta
+// here is left with no expectations at all, so any count taken on the duplicate path
+// fails this test.
+func (s *ImportServicesSuite) TestImportV2_DuplicateResolvesWhileJobLimitIsReached() {
+	old := paramtable.Get().DataCoordCfg.MaxImportJobNum.SwapTempValue("1")
+	defer paramtable.Get().DataCoordCfg.MaxImportJobNum.SwapTempValue(old)
+
+	importMeta := NewMockImportMeta(s.T())
+	server, _ := s.setupImportV2DuplicateBroadcast(importMeta, 4242, importV2RequestFilePath)
+
+	ctx := newImportV2IdempotentContext("run-1")
+	resp, err := server.ImportV2(ctx, newImportV2IdempotentRequest())
+
+	s.NoError(err)
+	s.Equal(int32(0), resp.GetStatus().GetCode())
+	s.Equal("4242", resp.GetJobID())
+}
+
+// The other half of the same contract: moving the limit behind the idempotency lookup
+// must not stop it applying to a request that actually creates a job.
+func (s *ImportServicesSuite) TestImportV2_JobLimitStillRejectsANewJob() {
+	old := paramtable.Get().DataCoordCfg.MaxImportJobNum.SwapTempValue("1")
+	defer paramtable.Get().DataCoordCfg.MaxImportJobNum.SwapTempValue(old)
+
+	importMeta := NewMockImportMeta(s.T())
+	importMeta.EXPECT().CountJobBy(mock.Anything, mock.Anything).Return(1)
+
+	server, broadcastAPI := s.setupImportV2DuplicateBroadcast(importMeta, 4242, importV2RequestFilePath)
+	// This key resolves to nothing, so the broadcast creates a new task and admission runs.
+	broadcastAPI.broadcastResult = &types.BroadcastAppendResult{BroadcastID: 12345}
+
+	ctx := newImportV2IdempotentContext("run-2")
+	resp, err := server.ImportV2(ctx, newImportV2IdempotentRequest())
+
+	s.NoError(err)
+	s.NotEqual(int32(0), resp.GetStatus().GetCode())
+	s.Contains(resp.GetStatus().GetReason(), "number of jobs has reached the limit")
+}

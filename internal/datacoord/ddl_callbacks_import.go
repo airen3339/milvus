@@ -88,6 +88,11 @@ func (c *DDLCallbacks) importV1AckCallback(ctx context.Context, result message.B
 
 // validateImportRequest validates the import request before broadcasting.
 // This includes all validation logic previously done in CheckCallback and Proxy.
+//
+// Everything here must be a pure function of the request: it runs before the
+// broadcaster's idempotency lookup, so a legitimate retry has to pass it again, and it
+// does, carrying the same request. Admission checks over mutable cluster state must
+// not live here -- see the BroadcastWithAdmission call in broadcastImport.
 func (s *Server) validateImportRequest(ctx context.Context, files []*msgpb.ImportFile, options []*commonpb.KeyValuePair) error {
 	// Validate timeout
 	_, err := importutilv2.GetTimeoutTs(options)
@@ -101,12 +106,6 @@ func (s *Server) validateImportRequest(ctx context.Context, files []*msgpb.Impor
 		if err != nil {
 			return err
 		}
-	}
-
-	// Validate max import job count
-	err = ValidateMaxImportJobExceed(ctx, s.importMeta)
-	if err != nil {
-		return err
 	}
 
 	if err := s.validateImportReplication(ctx, options); err != nil {
@@ -166,6 +165,28 @@ func (s *Server) isReplicatingClusterNow(ctx context.Context) (bool, error) {
 	return isReplicatingCluster(assignment.ReplicateConfiguration), nil
 }
 
+// jobIDFromDuplicatedBroadcast recovers the original import jobID from the broadcast
+// message the broadcaster returned on an idempotency hit. The broadcaster does not
+// know about import-specific structures, so the decode happens here.
+//
+// The request payload is deliberately NOT compared against the original: the key is
+// a trusted client-supplied identifier, and keeping it unique per logical request is
+// the client's contract. Enforcing that server-side would mean inventing an equality
+// predicate over file lists, and a false mismatch would reject a legitimate retry —
+// pushing the caller to mint a new key and import the data twice, the very outcome
+// this feature exists to prevent.
+func jobIDFromDuplicatedBroadcast(msg message.BroadcastMutableMessage) (int64, error) {
+	importMsg, err := message.AsBroadcastImportMessageV1(msg)
+	if err != nil {
+		return 0, merr.Wrap(err, "malformed duplicated import broadcast message")
+	}
+	body, err := importMsg.Body()
+	if err != nil {
+		return 0, merr.Wrap(err, "malformed duplicated import broadcast message body")
+	}
+	return body.GetJobID(), nil
+}
+
 // broadcastImport broadcasts the import message to all vchannels.
 // This method is called from the new ImportV2 flow where proxy calls DataCoord directly.
 func (s *Server) broadcastImport(ctx context.Context,
@@ -177,7 +198,8 @@ func (s *Server) broadcastImport(ctx context.Context,
 	schema *schemapb.CollectionSchema,
 	jobID int64,
 	vchannels []string,
-) error {
+	idempotencyKey string,
+) (duplicatedJobID int64, duplicated bool, err error) {
 	// Convert files to msgpb format for validation
 	msgFiles := lo.Map(files, func(file *internalpb.ImportFile, _ int) *msgpb.ImportFile {
 		return &msgpb.ImportFile{
@@ -188,20 +210,20 @@ func (s *Server) broadcastImport(ctx context.Context,
 
 	// Validate the request before broadcasting
 	if err := s.validateImportRequest(ctx, msgFiles, options); err != nil {
-		return merr.Wrap(err, "failed to validate import request")
+		return 0, false, merr.Wrap(err, "failed to validate import request")
 	}
 
 	// Get database name from collection metadata via broker
 	// This is safer than extracting from schema which may be stale
 	broadcaster, err := s.startBroadcastWithCollectionID(ctx, collectionID)
 	if err != nil {
-		return merr.Wrap(err, "failed to start broadcast with collection id")
+		return 0, false, merr.Wrap(err, "failed to start broadcast with collection id")
 	}
 	defer broadcaster.Close()
 
 	coll, err := s.broker.DescribeCollectionInternal(ctx, collectionID)
 	if err := merr.CheckRPCCall(coll, err); err != nil {
-		return err
+		return 0, false, err
 	}
 	// Build import message without deprecated MsgBase
 	msg := message.NewImportMessageBuilderV1().
@@ -220,12 +242,43 @@ func (s *Server) broadcastImport(ctx context.Context,
 			Schema:         schema, // TODO: should we use the schema from the collection?
 			JobID:          jobID,
 		}).
+		// The raw client key travels as-is. The broadcaster derives the dedup identity
+		// itself from the message type and the resource keys this broadcast holds
+		// (SharedDBName + ExclusiveCollectionName, see startBroadcastWithCollectionID),
+		// so the collection is already part of the scope. Prefixing the key here would
+		// only eat into the length budget the broadcaster validates against.
+		WithIdempotencyKey(idempotencyKey).
 		WithBroadcast(vchannels).
 		MustBuildBroadcast()
 
-	// Broadcast the message
-	_, err = broadcaster.Broadcast(ctx, msg)
-	return err
+	// Broadcast the message. The job-count limit is checked here rather than in
+	// validateImportRequest so that a retry carrying a known idempotency key can still
+	// reach its original job: the original is itself counted against the limit while it
+	// executes, so checking before the lookup would reject the retry and leave the
+	// client without the original jobID.
+	result, err := broadcaster.BroadcastWithAdmission(ctx, msg, func(ctx context.Context) error {
+		return ValidateMaxImportJobExceed(ctx, s.importMeta)
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	if result.Duplicated == nil {
+		return 0, false, nil
+	}
+	// The broadcaster resolved this idempotency key to an earlier broadcast, so no
+	// new job was created; recover what that broadcast carried.
+	originalJobID, err := jobIDFromDuplicatedBroadcast(result.Duplicated)
+	if err != nil {
+		return 0, false, err
+	}
+	// Never log the raw key: it is client-controlled and may carry sensitive data.
+	keyFingerprint := mlog.String("idempotencyKeyFingerprint", message.IdempotencyKeyFingerprint(idempotencyKey))
+
+	mlog.Info(ctx, "import broadcast deduplicated by idempotency key",
+		mlog.FieldCollectionID(collectionID),
+		mlog.FieldJobID(originalJobID),
+		keyFingerprint)
+	return originalJobID, true, nil
 }
 
 func (c *DDLCallbacks) registerImportCallbacks() {
