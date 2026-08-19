@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -99,6 +100,289 @@ func TestCatalogSegmentAssignments(t *testing.T) {
 	assert.Len(t, segments, 1)
 	assert.NoError(t, err)
 	assert.Equal(t, int64(2), segments[0].GetSegmentId())
+}
+
+func TestCatalogVChannelSummaryMetas(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("list_empty", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+
+		kv.EXPECT().LoadWithPrefix(mock.Anything, buildVChannelSummaryMetaPrefix("p1", common.VChannelSummaryViewTypeIdempotency)).Return(nil, nil, nil)
+		metas, err := catalog.ListVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency)
+		assert.NoError(t, err)
+		assert.Empty(t, metas)
+	})
+
+	t.Run("save_and_list", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+		meta := &streamingpb.VChannelSummaryMeta{
+			Vchannel:                   "v1",
+			Pchannel:                   "p1",
+			ViewType:                   common.VChannelSummaryViewTypeIdempotency,
+			SnapshotCheckpointTimetick: 100,
+			EvictedWatermarkTimetick:   10,
+			EntryCount:                 3,
+		}
+		data, err := proto.Marshal(meta)
+		assert.NoError(t, err)
+
+		expectedKVs := map[string]string{
+			buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypeIdempotency, "v1"): string(data),
+		}
+		kv.EXPECT().MultiSave(mock.Anything, expectedKVs).Return(nil)
+		err = catalog.SaveVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency, map[string]*streamingpb.VChannelSummaryMeta{
+			"v1": meta,
+		})
+		assert.NoError(t, err)
+
+		kv.EXPECT().LoadWithPrefix(mock.Anything, buildVChannelSummaryMetaPrefix("p1", common.VChannelSummaryViewTypeIdempotency)).Return(
+			[]string{buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypeIdempotency, "v1")},
+			[]string{string(data)},
+			nil,
+		)
+		metas, err := catalog.ListVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency)
+		assert.NoError(t, err)
+		assert.Len(t, metas, 1)
+		assert.Equal(t, meta.GetVchannel(), metas[0].GetVchannel())
+		assert.Equal(t, meta.GetPchannel(), metas[0].GetPchannel())
+		assert.Equal(t, meta.GetViewType(), metas[0].GetViewType())
+		assert.Equal(t, meta.GetSnapshotCheckpointTimetick(), metas[0].GetSnapshotCheckpointTimetick())
+		assert.Equal(t, meta.GetEvictedWatermarkTimetick(), metas[0].GetEvictedWatermarkTimetick())
+		assert.Equal(t, meta.GetEntryCount(), metas[0].GetEntryCount())
+	})
+
+	t.Run("save_uses_map_key_when_vchannel_empty", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+		meta := &streamingpb.VChannelSummaryMeta{ViewType: common.VChannelSummaryViewTypeIdempotency}
+		stored := &streamingpb.VChannelSummaryMeta{
+			Pchannel: "p1",
+			Vchannel: "v1",
+			ViewType: common.VChannelSummaryViewTypeIdempotency,
+		}
+		data, err := proto.Marshal(stored)
+		assert.NoError(t, err)
+
+		kv.EXPECT().MultiSave(mock.Anything, map[string]string{
+			buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypeIdempotency, "v1"): string(data),
+		}).Return(nil)
+		err = catalog.SaveVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency, map[string]*streamingpb.VChannelSummaryMeta{
+			"v1": meta,
+		})
+		assert.NoError(t, err)
+	})
+
+	t.Run("save_rejects_dimension_mismatch", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+
+		err := catalog.SaveVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency, map[string]*streamingpb.VChannelSummaryMeta{
+			"v1": {Pchannel: "p2", Vchannel: "v1", ViewType: common.VChannelSummaryViewTypeIdempotency},
+		})
+		assert.Error(t, err)
+
+		err = catalog.SaveVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency, map[string]*streamingpb.VChannelSummaryMeta{
+			"v1": {Pchannel: "p1", Vchannel: "v2", ViewType: common.VChannelSummaryViewTypeIdempotency},
+		})
+		assert.Error(t, err)
+
+		err = catalog.SaveVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency, map[string]*streamingpb.VChannelSummaryMeta{
+			"v1": {Pchannel: "p1", Vchannel: "v1", ViewType: common.VChannelSummaryViewTypePrimaryKeyIndex},
+		})
+		assert.Error(t, err)
+	})
+
+	t.Run("view_type_isolated_keys", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+		meta := &streamingpb.VChannelSummaryMeta{
+			Pchannel: "p1",
+			Vchannel: "v1",
+			ViewType: common.VChannelSummaryViewTypePrimaryKeyIndex,
+		}
+		data, err := proto.Marshal(meta)
+		assert.NoError(t, err)
+
+		kv.EXPECT().MultiSave(mock.Anything, map[string]string{
+			buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypePrimaryKeyIndex, "v1"): string(data),
+		}).Return(nil)
+		err = catalog.SaveVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypePrimaryKeyIndex, map[string]*streamingpb.VChannelSummaryMeta{
+			"v1": meta,
+		})
+		assert.NoError(t, err)
+		assert.NotEqual(t, buildVChannelSummaryMetaPrefix("p1", common.VChannelSummaryViewTypeIdempotency), buildVChannelSummaryMetaPrefix("p1", common.VChannelSummaryViewTypePrimaryKeyIndex))
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+
+		kv.EXPECT().MultiRemove(mock.Anything, []string{
+			buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypeIdempotency, "v1"),
+			buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypeIdempotency, "v2"),
+		}).Return(nil)
+		err := catalog.RemoveVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency, []string{"v1", "v2"})
+		assert.NoError(t, err)
+	})
+
+	t.Run("list_unmarshal_error", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+
+		kv.EXPECT().LoadWithPrefix(mock.Anything, buildVChannelSummaryMetaPrefix("p1", common.VChannelSummaryViewTypeIdempotency)).Return(
+			[]string{buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypeIdempotency, "v1")},
+			[]string{"invalid-proto"},
+			nil,
+		)
+		metas, err := catalog.ListVChannelSummaryMetas(ctx, "p1", common.VChannelSummaryViewTypeIdempotency)
+		assert.Error(t, err)
+		assert.Nil(t, metas)
+	})
+}
+
+// TestCatalogVChannelSummaryMetasRecover pins ListVChannelSummaryMetas against a
+// REAL etcdkv, which returns keys that INCLUDE the metaKV rootPath. The prefix
+// must be stripped rootPath-tolerantly: a naive strings.TrimPrefix leaves the
+// whole key as the vchannel name, recovery fails with "vchannel mismatch", and
+// the WAL reopen wedges on streamingnode restart — every collection on the
+// pchannel becomes unloadable. The mock-based save_and_list case above cannot
+// cover this: the mock returns the relative key, not the rootPath-prefixed one.
+func TestCatalogVChannelSummaryMetasRecover(t *testing.T) {
+	etcdCli, _ := kvfactory.GetEtcdAndPath()
+	rootPath := "testCatalogVChannelSummaryMetasRecover-" + uuid.New().String() + "/meta"
+	kv := etcdkv.NewEtcdKV(etcdCli, rootPath)
+	catalog := NewCataLog(kv)
+	ctx := context.Background()
+
+	pchannel := "by-dev-rootcoord-dml_0"
+	vchannel := "by-dev-rootcoord-dml_0_123456789v0"
+	err := catalog.SaveVChannelSummaryMetas(ctx, pchannel, common.VChannelSummaryViewTypeIdempotency,
+		map[string]*streamingpb.VChannelSummaryMeta{
+			vchannel: {
+				Pchannel:                   pchannel,
+				Vchannel:                   vchannel,
+				ViewType:                   common.VChannelSummaryViewTypeIdempotency,
+				SnapshotCheckpointTimetick: 100,
+			},
+		})
+	assert.NoError(t, err)
+
+	metas, err := catalog.ListVChannelSummaryMetas(ctx, pchannel, common.VChannelSummaryViewTypeIdempotency)
+	if assert.NoError(t, err) && assert.Len(t, metas, 1) {
+		assert.Equal(t, vchannel, metas[0].GetVchannel())
+		assert.Equal(t, pchannel, metas[0].GetPchannel())
+		assert.Equal(t, common.VChannelSummaryViewTypeIdempotency, metas[0].GetViewType())
+	}
+
+	err = catalog.RemoveVChannelSummaryMetas(ctx, pchannel, common.VChannelSummaryViewTypeIdempotency, []string{vchannel})
+	assert.NoError(t, err)
+}
+
+func TestCatalogPChannelSummaryMeta(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("get_missing", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+
+		kv.EXPECT().Load(mock.Anything, buildPChannelSummaryMetaKey("p1")).Return("", merr.ErrIoKeyNotFound)
+		meta, err := catalog.GetPChannelSummaryMeta(ctx, "p1")
+		assert.NoError(t, err)
+		assert.Nil(t, meta)
+	})
+
+	t.Run("save_and_get", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+		meta := &streamingpb.PChannelSummaryMeta{
+			Pchannel:                 "p1",
+			SourceCheckpointTimetick: 120,
+			LatestGeneration:         3,
+			MinAvailableGeneration:   1,
+			SourceCheckpointMessageId: &commonpb.MessageID{
+				WALName: commonpb.WALName_Test,
+				Id:      "120",
+			},
+			MinInUseGeneration: 2,
+		}
+		data, err := proto.Marshal(meta)
+		assert.NoError(t, err)
+
+		kv.EXPECT().Save(mock.Anything, buildPChannelSummaryMetaKey("p1"), string(data)).Return(nil)
+		err = catalog.SavePChannelSummaryMeta(ctx, "p1", meta)
+		assert.NoError(t, err)
+
+		kv.EXPECT().Load(mock.Anything, buildPChannelSummaryMetaKey("p1")).Return(string(data), nil)
+		got, err := catalog.GetPChannelSummaryMeta(ctx, "p1")
+		assert.NoError(t, err)
+		assert.Equal(t, meta.GetPchannel(), got.GetPchannel())
+		assert.Equal(t, meta.GetSourceCheckpointTimetick(), got.GetSourceCheckpointTimetick())
+		assert.Equal(t, meta.GetMinAvailableGeneration(), got.GetMinAvailableGeneration())
+		assert.Equal(t, meta.GetLatestGeneration(), got.GetLatestGeneration())
+		assert.Equal(t, meta.GetSourceCheckpointMessageId().GetId(), got.GetSourceCheckpointMessageId().GetId())
+		assert.Equal(t, meta.GetMinInUseGeneration(), got.GetMinInUseGeneration())
+	})
+
+	t.Run("save_rejects_pchannel_mismatch", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+
+		err := catalog.SavePChannelSummaryMeta(ctx, "p1", &streamingpb.PChannelSummaryMeta{Pchannel: "p2"})
+		assert.Error(t, err)
+	})
+
+	t.Run("get_unmarshal_error", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv)
+
+		kv.EXPECT().Load(mock.Anything, buildPChannelSummaryMetaKey("p1")).Return("invalid-proto", nil)
+		meta, err := catalog.GetPChannelSummaryMeta(ctx, "p1")
+		assert.Error(t, err)
+		assert.Nil(t, meta)
+	})
+
+	t.Run("compare_and_swap", func(t *testing.T) {
+		kv := mocks.NewMetaKv(t)
+		catalog := NewCataLog(kv).(*catalog)
+		key := buildPChannelSummaryMetaKey("p1")
+		current := &streamingpb.PChannelSummaryMeta{
+			Pchannel:                 "p1",
+			SourceCheckpointTimetick: 100,
+			LatestGeneration:         1,
+		}
+		currentData, err := proto.Marshal(current)
+		assert.NoError(t, err)
+		target := &streamingpb.PChannelSummaryMeta{
+			Pchannel:                 "p1",
+			SourceCheckpointTimetick: 200,
+			LatestGeneration:         2,
+		}
+		targetData, err := proto.Marshal(target)
+		assert.NoError(t, err)
+
+		kv.EXPECT().CompareVersionAndSwap(mock.Anything, key, int64(0), string(currentData)).Return(true, nil).Once()
+		swapped, err := catalog.CompareAndSwapPChannelSummaryMeta(ctx, "p1", nil, current)
+		assert.NoError(t, err)
+		assert.True(t, swapped)
+
+		kv.EXPECT().CompareVersionAndSwap(mock.Anything, key, int64(0), string(currentData)).Return(false, nil).Once()
+		swapped, err = catalog.CompareAndSwapPChannelSummaryMeta(ctx, "p1", nil, current)
+		assert.NoError(t, err)
+		assert.False(t, swapped)
+
+		kv.EXPECT().MultiSaveAndRemove(mock.Anything, map[string]string{key: string(targetData)}, mock.Anything, mock.Anything).Return(nil).Once()
+		swapped, err = catalog.CompareAndSwapPChannelSummaryMeta(ctx, "p1", current, target)
+		assert.NoError(t, err)
+		assert.True(t, swapped)
+
+		kv.EXPECT().MultiSaveAndRemove(mock.Anything, map[string]string{key: string(targetData)}, mock.Anything, mock.Anything).Return(merr.WrapErrIoFailedReason("failed to execute transaction")).Once()
+		swapped, err = catalog.CompareAndSwapPChannelSummaryMeta(ctx, "p1", current, target)
+		assert.NoError(t, err)
+		assert.False(t, swapped)
+	})
 }
 
 func TestCatalogVChannel(t *testing.T) {
@@ -375,6 +659,17 @@ func TestBuildPrefixAndKey(t *testing.T) {
 
 	assert.Equal(t, "streamingnode-meta/wal/p1/consume-checkpoint", buildConsumeCheckpointKey("p1"))
 	assert.Equal(t, "streamingnode-meta/wal/p2/consume-checkpoint", buildConsumeCheckpointKey("p2"))
+
+	assert.Equal(t, "streamingnode-meta/wal/p1/summary-store/", buildSummaryStorePrefix("p1"))
+	assert.Equal(t, "streamingnode-meta/wal/p2/summary-store/", buildSummaryStorePrefix("p2"))
+
+	assert.Equal(t, "streamingnode-meta/wal/p1/summary-store/pchannel-summary-meta", buildPChannelSummaryMetaKey("p1"))
+	assert.Equal(t, "streamingnode-meta/wal/p2/summary-store/pchannel-summary-meta", buildPChannelSummaryMetaKey("p2"))
+
+	assert.Equal(t, "streamingnode-meta/wal/p1/summary-store/vchannel-summary-meta/idempotency/", buildVChannelSummaryMetaPrefix("p1", common.VChannelSummaryViewTypeIdempotency))
+	assert.Equal(t, "streamingnode-meta/wal/p1/summary-store/vchannel-summary-meta/pkindex/", buildVChannelSummaryMetaPrefix("p1", common.VChannelSummaryViewTypePrimaryKeyIndex))
+	assert.Equal(t, "streamingnode-meta/wal/p1/summary-store/vchannel-summary-meta/idempotency/v1", buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypeIdempotency, "v1"))
+	assert.Equal(t, "streamingnode-meta/wal/p1/summary-store/vchannel-summary-meta/pkindex/v1", buildVChannelSummaryMetaKey("p1", common.VChannelSummaryViewTypePrimaryKeyIndex, "v1"))
 
 	assert.Equal(t, "streamingnode-meta/wal/p1/salvage-checkpoint/cluster-a", buildSalvageCheckpointPath("p1", "cluster-a"))
 	assert.Equal(t, "streamingnode-meta/wal/p2/salvage-checkpoint/cluster-b", buildSalvageCheckpointPath("p2", "cluster-b"))

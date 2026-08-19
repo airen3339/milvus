@@ -27,6 +27,21 @@ type RecoverySnapshot struct {
 	// SalvageCheckpoint captures the replicate checkpoint at force-promote time.
 	// It must be persisted before the consume checkpoint so that the ordering guarantee holds.
 	SalvageCheckpoint *utility.ReplicateCheckpoint
+
+	// SummarySnapshots contains the recovered in-memory summary snapshots. They are
+	// plain data: the idempotency interceptor is today's only consumer and turns
+	// them into its dedup window, but nothing here is specific to that use. Rebuilt
+	// from the pchannel summary store during recovery, never persisted to etcd.
+	SummarySnapshots map[string]*VChannelSummarySnapshot
+	// pchannelSummaryRecords are pending physical summary records grouped by vchannel.
+	// They are written to pchannelSummaryChunk before advancing the pchannel consume checkpoint.
+	pchannelSummaryRecords map[string][]*streamingpb.SummaryEntry
+	// vchannelSummaryMetaUpdates are pending logical view metadata updates.
+	// They are persisted before PChannelSummaryMeta uses their GC boundary.
+	vchannelSummaryMetaUpdates map[string]*summaryMetaUpdate
+	// pchannelSummarySourceCheckpoint is the source pchannel checkpoint covered by
+	// the latest pchannelSummaryChunk. It is persisted before the pchannel consume checkpoint.
+	pchannelSummarySourceCheckpoint *WALCheckpoint
 }
 
 // AlterWALInfo contains information about WAL alteration process.
