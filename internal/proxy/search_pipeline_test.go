@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/search_agg"
 	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/function/highlight"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -86,6 +87,26 @@ func (s *SearchPipelineSuite) TestBuildChainFromFunctionChainRerankMeta() {
 	s.Require().NoError(err)
 
 	fc, err := buildChainFromMeta(&functionChainRerankMeta{repr: repr}, nil, nil, nil, memory.NewGoAllocator())
+	s.Require().NoError(err)
+	s.NotNil(fc)
+}
+
+func (s *SearchPipelineSuite) TestBuildMergeChainFromFunctionChainRerankMeta() {
+	repr, err := chain.ProtoChainToRepr(l2FunctionChain(&schemapb.FunctionChainOp{
+		Op: types.OpTypeMerge,
+		Params: map[string]*schemapb.FunctionParamValue{
+			chain.MergeParamStrategy: chainStringParam(string(chain.MergeStrategyRRF)),
+		},
+	}))
+	s.Require().NoError(err)
+
+	fc, err := buildChainFromMeta(
+		&functionChainRerankMeta{repr: repr},
+		nil,
+		[]string{"IP", "L2"},
+		nil,
+		memory.NewGoAllocator(),
+	)
 	s.Require().NoError(err)
 	s.NotNil(fc)
 }
@@ -301,7 +322,15 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 	reduced, err := reduceOp.run(context.Background(), s.span, []*internalpb.SearchResults{data})
 	s.Require().NoError(err)
 
-	repr, err := chain.ProtoChainToRepr(l2LimitFunctionChain(limit))
+	repr, err := chain.ProtoChainToRepr(l2FunctionChain(
+		mapOp(types.ScoreFieldName, "num_combine", columnArg(types.ScoreFieldName), columnArg("ts")),
+		&schemapb.FunctionChainOp{
+			Op: types.OpTypeLimit,
+			Params: map[string]*schemapb.FunctionParamValue{
+				"limit": chainIntParam(limit),
+			},
+		},
+	))
 	s.Require().NoError(err)
 
 	op := rerankOperator{
@@ -309,7 +338,10 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 		topK:         topk,
 		roundDecimal: -1,
 		collSchema:   schema,
-		rerankMeta:   &functionChainRerankMeta{repr: repr},
+		rerankMeta: &functionChainRerankMeta{
+			repr:            repr,
+			inputFieldNames: []string{"ts"},
+		},
 	}
 
 	outputs, err := op.run(context.Background(), s.span, reduced[0], []string{"IP"})
@@ -321,6 +353,152 @@ func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMeta() {
 	s.Equal(limit, result.GetTopK())
 	s.Len(result.GetScores(), int(nq*limit))
 	s.Len(result.GetIds().GetIntId().GetData(), int(nq*limit))
+	s.Empty(result.GetFieldsData())
+}
+
+func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMerge() {
+	repr, err := chain.ProtoChainToRepr(l2FunctionChain(
+		&schemapb.FunctionChainOp{
+			Op: types.OpTypeMerge,
+			Params: map[string]*schemapb.FunctionParamValue{
+				chain.MergeParamStrategy: chainStringParam(string(chain.MergeStrategyRRF)),
+			},
+		},
+		&schemapb.FunctionChainOp{
+			Op: types.OpTypeLimit,
+			Params: map[string]*schemapb.FunctionParamValue{
+				"limit": chainIntParam(3),
+			},
+		},
+	))
+	s.Require().NoError(err)
+
+	result := func(ids []int64, scores []float32) *milvuspb.SearchResults {
+		return &milvuspb.SearchResults{
+			Status: merr.Success(),
+			Results: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       int64(len(ids)),
+				Topks:      []int64{int64(len(ids))},
+				Ids:        testSearchResultIDs(ids...),
+				Scores:     scores,
+			},
+		}
+	}
+
+	op := rerankOperator{
+		nq:           1,
+		topK:         3,
+		roundDecimal: -1,
+		rerankMeta:   &functionChainRerankMeta{repr: repr},
+	}
+	outputs, err := op.run(
+		context.Background(),
+		s.span,
+		[]*milvuspb.SearchResults{
+			result([]int64{1, 2}, []float32{0.9, 0.8}),
+			result([]int64{2, 3}, []float32{0.95, 0.7}),
+		},
+		[]string{"IP", "COSINE"},
+	)
+	s.Require().NoError(err)
+	s.Require().Len(outputs, 1)
+
+	merged := outputs[0].(*milvuspb.SearchResults).GetResults()
+	s.Equal([]int64{3}, merged.GetTopks())
+	s.Equal([]int64{2, 1, 3}, merged.GetIds().GetIntId().GetData())
+	s.Require().Len(merged.GetScores(), 3)
+	s.Greater(merged.GetScores()[0], merged.GetScores()[1])
+	s.Greater(merged.GetScores()[1], merged.GetScores()[2])
+}
+
+func (s *SearchPipelineSuite) TestRerankOpWithFunctionChainMergeElementLevel() {
+	repr, err := chain.ProtoChainToRepr(l2FunctionChain(
+		&schemapb.FunctionChainOp{
+			Op: types.OpTypeMerge,
+			Params: map[string]*schemapb.FunctionParamValue{
+				chain.MergeParamStrategy: chainStringParam(string(chain.MergeStrategyRRF)),
+			},
+		},
+		&schemapb.FunctionChainOp{
+			Op: types.OpTypeLimit,
+			Params: map[string]*schemapb.FunctionParamValue{
+				"limit": chainIntParam(3),
+			},
+		},
+	))
+	s.Require().NoError(err)
+
+	result := func(ids []int64, elementIndices []int64, scores []float32) *milvuspb.SearchResults {
+		return &milvuspb.SearchResults{
+			Status: merr.Success(),
+			Results: &schemapb.SearchResultData{
+				NumQueries:     1,
+				TopK:           int64(len(ids)),
+				Topks:          []int64{int64(len(ids))},
+				Ids:            testSearchResultIDs(ids...),
+				Scores:         scores,
+				ElementIndices: &schemapb.LongArray{Data: elementIndices},
+			},
+		}
+	}
+
+	op := rerankOperator{
+		nq:           1,
+		topK:         3,
+		roundDecimal: -1,
+		rerankMeta:   &functionChainRerankMeta{repr: repr},
+	}
+	outputs, err := op.run(
+		context.Background(),
+		s.span,
+		[]*milvuspb.SearchResults{
+			result([]int64{1, 1}, []int64{0, 1}, []float32{0.9, 0.8}),
+			result([]int64{1, 2}, []int64{1, 0}, []float32{0.95, 0.7}),
+		},
+		[]string{"IP", "COSINE"},
+	)
+	s.Require().NoError(err)
+	s.Require().Len(outputs, 1)
+
+	merged := outputs[0].(*milvuspb.SearchResults).GetResults()
+	s.Equal([]int64{3}, merged.GetTopks())
+	s.Equal([]int64{1, 1, 2}, merged.GetIds().GetIntId().GetData())
+	s.Equal([]int64{1, 0, 0}, merged.GetElementIndices().GetData())
+	s.Require().Len(merged.GetScores(), 3)
+	s.Greater(merged.GetScores()[0], merged.GetScores()[1])
+
+	emptyOutputs, err := op.run(
+		context.Background(),
+		s.span,
+		[]*milvuspb.SearchResults{
+			{
+				Status: merr.Success(),
+				Results: &schemapb.SearchResultData{
+					NumQueries:     1,
+					Topks:          []int64{0},
+					Ids:            &schemapb.IDs{},
+					Scores:         []float32{},
+					ElementIndices: &schemapb.LongArray{},
+				},
+			},
+			{
+				Status: merr.Success(),
+				Results: &schemapb.SearchResultData{
+					NumQueries:     1,
+					Topks:          []int64{0},
+					Ids:            &schemapb.IDs{},
+					Scores:         []float32{},
+					ElementIndices: &schemapb.LongArray{},
+				},
+			},
+		},
+		[]string{"IP", "COSINE"},
+	)
+	s.Require().NoError(err)
+	empty := emptyOutputs[0].(*milvuspb.SearchResults).GetResults()
+	s.NotNil(empty.GetElementIndices())
+	s.Empty(empty.GetElementIndices().GetData())
 }
 
 func (s *SearchPipelineSuite) TestElementBestCollapseOp_CollapsesElementLevelResultsByRowID() {
@@ -788,7 +966,7 @@ func (s *SearchPipelineSuite) TestElementBestCollapseOp_RejectsSumCollapseForNeg
 	s.Contains(err.Error(), "only supported for positively related metrics")
 }
 
-func (s *SearchPipelineSuite) TestElementLevelHybridPrepareAndRestoreKeys() {
+func (s *SearchPipelineSuite) TestElementLevelHybridPreservesNativeKeys() {
 	input := &milvuspb.SearchResults{
 		Status: merr.Success(),
 		Results: &schemapb.SearchResultData{
@@ -813,45 +991,29 @@ func (s *SearchPipelineSuite) TestElementLevelHybridPrepareAndRestoreKeys() {
 		},
 	}
 
-	prepared, err := prepareElementLevelHybridResult(input)
+	prepared, err := normalizeElementLevelHybridResult(input)
 	s.Require().NoError(err)
-	preparedIDs := prepared.GetResults().GetIds().GetStrId().GetData()
-	s.Require().Len(preparedIDs, 3)
+	s.Same(input, prepared)
+	s.Equal([]int64{10, 10, 20}, prepared.GetResults().GetIds().GetIntId().GetData())
+	s.Equal([]int64{0, 2, 1}, prepared.GetResults().GetElementIndices().GetData())
 	s.Require().Len(prepared.GetResults().GetGroupByFieldValues(), 1)
 	s.Equal([]int64{10, 10, 20}, prepared.GetResults().GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
 
-	rankResult := &milvuspb.SearchResults{
+	empty := &milvuspb.SearchResults{
 		Status: merr.Success(),
 		Results: &schemapb.SearchResultData{
 			NumQueries: 1,
-			TopK:       2,
-			Topks:      []int64{2},
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_StrId{
-					StrId: &schemapb.StringArray{Data: []string{preparedIDs[1], preparedIDs[2]}},
-				},
-			},
-			Scores: []float32{0.99, 0.88},
-			GroupByFieldValues: []*schemapb.FieldData{{
-				FieldId:   100,
-				FieldName: "pk",
-				Type:      schemapb.DataType_Int64,
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{10, 20}}},
-				}},
-			}},
+			TopK:       0,
+			Topks:      []int64{0},
 		},
 	}
-
-	restored, err := restoreElementLevelHybridRankResult(rankResult)
+	normalizedEmpty, err := normalizeElementLevelHybridResult(empty)
 	s.Require().NoError(err)
-	s.Equal([]int64{10, 20}, restored.GetResults().GetIds().GetIntId().GetData())
-	s.Equal([]int64{2, 1}, restored.GetResults().GetElementIndices().GetData())
-	s.Equal([]float32{0.99, 0.88}, restored.GetResults().GetScores())
-	s.Require().Len(restored.GetResults().GetGroupByFieldValues(), 1)
-	s.Equal([]int64{10, 20}, restored.GetResults().GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
+	s.NotSame(empty, normalizedEmpty)
+	s.NotNil(normalizedEmpty.GetResults().GetElementIndices())
+	s.Empty(normalizedEmpty.GetResults().GetElementIndices().GetData())
 
-	_, err = prepareElementLevelHybridResult(&milvuspb.SearchResults{
+	_, err = normalizeElementLevelHybridResult(&milvuspb.SearchResults{
 		Status: merr.Success(),
 		Results: &schemapb.SearchResultData{
 			NumQueries: 1,
@@ -1097,22 +1259,19 @@ func (s *SearchPipelineSuite) TestComputeFieldIdxsByOriginalOrderCopiesSharedCom
 	s.Equal([][]int64{{105, 205}, {101, 201}, {104, 204}, {102, 202}}, fieldIdxs)
 }
 
-func (s *SearchPipelineSuite) TestHybridAssembleOp_ElementLevelHybridUsesElementKey() {
+func (s *SearchPipelineSuite) TestHybridAssembleOp_ElementLevelHybridUsesNativeCandidateKey() {
 	reduced := &milvuspb.SearchResults{
 		Results: &schemapb.SearchResultData{
 			NumQueries: 1,
 			TopK:       3,
 			Topks:      []int64{3},
 			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_StrId{
-					StrId: &schemapb.StringArray{Data: []string{
-						makeHybridElementKey(int64(10), 0),
-						makeHybridElementKey(int64(10), 2),
-						makeHybridElementKey(int64(20), 1),
-					}},
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{10, 10, 20}},
 				},
 			},
-			Scores: []float32{0.8, 0.9, 0.7},
+			Scores:         []float32{0.8, 0.9, 0.7},
+			ElementIndices: &schemapb.LongArray{Data: []int64{0, 2, 1}},
 			FieldsData: []*schemapb.FieldData{
 				{
 					Type:      schemapb.DataType_Int64,
@@ -2856,11 +3015,9 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe_Ele
 			s.Require().True(ok)
 			s.Require().Len(rankData, 1)
 			data := rankData[0].GetResults()
-			s.Equal([]string{
-				makeHybridElementKey(int64(10), 0),
-				makeHybridElementKey(int64(10), 2),
-				makeHybridElementKey(int64(20), 1),
-			}, data.GetIds().GetStrId().GetData())
+			s.Equal([]int64{10, 10, 20}, data.GetIds().GetIntId().GetData())
+			s.Equal([]int64{0, 2, 1}, data.GetElementIndices().GetData())
+			s.Nil(data.GetIds().GetStrId())
 			s.Equal([]int64{100, 100, 200}, data.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 
 			return []any{&milvuspb.SearchResults{
@@ -2870,14 +3027,12 @@ func (s *SearchPipelineSuite) TestHybridSearchWithRequeryAndRerankByDataPipe_Ele
 					TopK:       2,
 					Topks:      []int64{2},
 					Ids: &schemapb.IDs{
-						IdField: &schemapb.IDs_StrId{
-							StrId: &schemapb.StringArray{Data: []string{
-								makeHybridElementKey(int64(10), 2),
-								makeHybridElementKey(int64(20), 1),
-							}},
+						IdField: &schemapb.IDs_IntId{
+							IntId: &schemapb.LongArray{Data: []int64{10, 20}},
 						},
 					},
-					Scores: []float32{0.99, 0.88},
+					Scores:         []float32{0.99, 0.88},
+					ElementIndices: &schemapb.LongArray{Data: []int64{2, 1}},
 				},
 			}}, nil
 		}), nil
