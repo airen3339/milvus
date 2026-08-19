@@ -75,6 +75,13 @@ func TestImportUtil_NewPreImportTasks(t *testing.T) {
 }
 
 func TestImportUtil_NewImportTasks(t *testing.T) {
+	oldSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("true")
+	oldCompaction := Params.DataCoordCfg.EnableCompaction.SwapTempValue("true")
+	t.Cleanup(func() {
+		Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
+		Params.DataCoordCfg.EnableCompaction.SwapTempValue(oldCompaction)
+	})
+
 	dataSize := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
 	fileGroups := [][]*datapb.ImportFileStats{
 		{
@@ -115,11 +122,23 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 		},
 	}
 	alloc := allocator.NewMockAllocator(t)
+	allocNCalls := 0
 	alloc.EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+		allocNCalls++
+		if allocNCalls == 1 {
+			// NewImportTasks must have snapshotted the job-level decision before
+			// this first allocation. A later config change cannot create a mixed
+			// batch where only some tasks have sorted targets.
+			Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
+		}
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil)
+	nextSegmentID := int64(1000)
+	alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+		nextSegmentID++
+		return nextSegmentID, nil
+	})
 	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(rand.Uint64(), nil)
 
 	catalog := mocks.NewDataCoordCatalog(t)
@@ -147,7 +166,79 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 	for _, task := range tasks {
 		segmentIDs := task.(*importTask).GetSegmentIDs()
 		assert.Equal(t, 3, len(segmentIDs))
+		assert.Len(t, task.(*importTask).GetSortedSegmentIDs(), len(segmentIDs))
+		for _, segmentID := range segmentIDs {
+			assert.True(t, meta.GetSegment(context.Background(), segmentID).GetIsInvisible(),
+				"a sort-planned import origin must persist that it awaits its replacement")
+		}
 	}
+	assert.Equal(t, 1+len(tasks), allocNCalls)
+
+	// A restart may leave only part of a job's tasks persisted. The new
+	// process can start with the opposite static config, but the remaining
+	// tasks must inherit the existing job plan rather than form a mixed plan.
+	existingNoSortTask := &importTask{}
+	existingNoSortTask.task.Store(&datapb.ImportTaskV2{
+		JobID:      job.GetJobID(),
+		TaskID:     900,
+		SegmentIDs: []int64{901},
+	})
+	restartedImportMeta := NewMockImportMeta(t)
+	restartedImportMeta.EXPECT().GetTaskBy(mock.Anything, mock.Anything, mock.Anything).
+		Return([]ImportTask{existingNoSortTask})
+	previousSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("true")
+	defer Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(previousSort)
+
+	restartedTasks, err := NewImportTasks(fileGroups[:1], job, alloc, meta, restartedImportMeta, 1*1024*1024*1024)
+	assert.NoError(t, err)
+	if assert.Len(t, restartedTasks, 1) {
+		restartedTask := restartedTasks[0].(*importTask)
+		assert.Empty(t, restartedTask.GetSortedSegmentIDs())
+		for _, segmentID := range restartedTask.GetSegmentIDs() {
+			assert.False(t, meta.GetSegment(context.Background(), segmentID).GetIsInvisible())
+		}
+	}
+	assert.Equal(t, 2+len(tasks), allocNCalls, "the inherited no-sort plan must not allocate sorted targets")
+
+	// Older DataCoord versions preallocated SortedSegmentIDs for L0 imports
+	// even though L0 never entered sort compaction. Recovering a partially
+	// persisted legacy job must treat those IDs as historical metadata: the
+	// remaining task is still an L0 origin plan and its origins must be visible.
+	legacyL0Job := &importJob{ImportJob: &datapb.ImportJob{
+		JobID:        2,
+		CollectionID: job.GetCollectionID(),
+		Schema:       job.GetSchema(),
+		Options: []*commonpb.KeyValuePair{
+			{Key: importutilv2.L0Import, Value: "true"},
+		},
+	}}
+	legacyL0Task := &importTask{}
+	legacyL0Task.task.Store(&datapb.ImportTaskV2{
+		JobID:            legacyL0Job.GetJobID(),
+		TaskID:           910,
+		SegmentIDs:       []int64{911},
+		SortedSegmentIDs: []int64{912},
+	})
+	legacyL0Meta := NewMockImportMeta(t)
+	legacyL0Meta.EXPECT().GetTaskBy(mock.Anything, mock.Anything, mock.Anything).
+		Return([]ImportTask{legacyL0Task})
+	allocNCallsBeforeL0 := allocNCalls
+
+	l0Tasks, err := NewImportTasks(fileGroups[:1], legacyL0Job, alloc, meta, legacyL0Meta, 1*1024*1024*1024)
+	assert.NoError(t, err)
+	if assert.Len(t, l0Tasks, 1) {
+		l0Task := l0Tasks[0].(*importTask)
+		assert.Empty(t, l0Task.GetSortedSegmentIDs(), "legacy sorted IDs must not turn an L0 job into a sort plan")
+		for _, segmentID := range l0Task.GetSegmentIDs() {
+			segment := meta.GetSegment(context.Background(), segmentID)
+			if assert.NotNil(t, segment) {
+				assert.Equal(t, datapb.SegmentLevel_L0, segment.GetLevel())
+				assert.False(t, segment.GetIsInvisible(), "L0 origins are the final imported segments")
+			}
+		}
+	}
+	assert.Equal(t, allocNCallsBeforeL0+1, allocNCalls,
+		"L0 recovery allocates task IDs only and must not allocate replacement segment IDs")
 }
 
 func TestImportUtil_NewImportTasksWithDataTt(t *testing.T) {
@@ -1360,4 +1451,112 @@ func TestImportUtil_ValidateMaxImportJobExceed(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "The number of jobs has reached the limit")
 	})
+}
+
+// Whether an import job sorts is decided by its plan -- the preallocated
+// sorted segment IDs -- never by the live switch. Reading the switch would
+// break both toggle directions mid-import: off completes the job on origin
+// segments published invisible, on demands sorted IDs that were never
+// allocated (checkSortingJob indexes into them positionally).
+func TestImportSortPlanned(t *testing.T) {
+	mk := func(taskID int64, originIDs, sortedIDs []int64) ImportTask {
+		task := &importTask{}
+		task.task.Store(&datapb.ImportTaskV2{
+			TaskID:           taskID,
+			SegmentIDs:       originIDs,
+			SortedSegmentIDs: sortedIDs,
+		})
+		return task
+	}
+
+	planned, err := importSortPlanned(nil)
+	assert.NoError(t, err)
+	assert.False(t, planned)
+
+	planned, err = importSortPlanned([]ImportTask{mk(1, []int64{1}, nil)})
+	assert.NoError(t, err)
+	assert.False(t, planned)
+
+	planned, err = importSortPlanned([]ImportTask{
+		mk(1, []int64{1}, []int64{11}),
+		mk(2, []int64{2, 3}, []int64{12, 13}),
+	})
+	assert.NoError(t, err)
+	assert.True(t, planned)
+
+	_, err = importSortPlanned([]ImportTask{mk(1, []int64{1, 2}, []int64{11})})
+	assert.ErrorIs(t, err, merr.ErrImportSysFailed)
+	assert.Contains(t, err.Error(), "2 origin segments and 1 sorted segments")
+
+	_, err = importSortPlanned([]ImportTask{
+		mk(1, []int64{1}, nil),
+		mk(2, []int64{2}, []int64{12}),
+	})
+	assert.ErrorIs(t, err, merr.ErrImportSysFailed)
+	assert.Contains(t, err.Error(), "both sorted and unsorted tasks")
+
+	assert.NotPanics(t, func() {
+		planned, err := importSortPlanned([]ImportTask{nil})
+		assert.False(t, planned)
+		assert.ErrorIs(t, err, merr.ErrImportSysFailed)
+	})
+	assert.NotPanics(t, func() {
+		var task *importTask
+		planned, err := importSortPlanned([]ImportTask{task})
+		assert.False(t, planned)
+		assert.ErrorIs(t, err, merr.ErrImportSysFailed)
+	})
+
+	legacyL0Job := &importJob{ImportJob: &datapb.ImportJob{
+		Options: []*commonpb.KeyValuePair{{Key: importutilv2.L0Import, Value: "true"}},
+	}}
+	planned, err = importSortPlannedForJob(legacyL0Job, []ImportTask{
+		mk(1, []int64{1}, []int64{11}),
+		mk(2, []int64{2}, nil),
+	})
+	assert.NoError(t, err, "legacy L0 sorted IDs are ignored instead of being validated as an executable plan")
+	assert.False(t, planned)
+
+	t.Run("L0 still validates task concrete values", func(t *testing.T) {
+		var typedNil *importTask
+		wrongType := &preImportTask{}
+		wrongType.task.Store(&datapb.PreImportTask{TaskID: 3})
+		for name, corruptTask := range map[string]ImportTask{
+			"nil":        nil,
+			"typed nil":  typedNil,
+			"wrong type": wrongType,
+		} {
+			t.Run(name, func(t *testing.T) {
+				assert.NotPanics(t, func() {
+					planned, err := importSortPlannedForJob(legacyL0Job, []ImportTask{corruptTask})
+					assert.False(t, planned)
+					assert.ErrorIs(t, err, merr.ErrImportSysFailed)
+				})
+			})
+		}
+	})
+}
+
+func TestImportProgressIgnoresLegacyL0SortedIDs(t *testing.T) {
+	const jobID = int64(100)
+	job := &importJob{ImportJob: &datapb.ImportJob{
+		JobID: jobID,
+		Options: []*commonpb.KeyValuePair{
+			{Key: importutilv2.L0Import, Value: "true"},
+		},
+	}}
+	task := &importTask{}
+	task.task.Store(&datapb.ImportTaskV2{
+		JobID:            jobID,
+		TaskID:           101,
+		SegmentIDs:       []int64{102},
+		SortedSegmentIDs: []int64{103},
+	})
+	importMeta := NewMockImportMeta(t)
+	importMeta.EXPECT().GetTaskBy(mock.Anything, mock.Anything, mock.Anything).
+		Return([]ImportTask{task}).Once()
+	importMeta.EXPECT().GetJob(mock.Anything, jobID).Return(job).Twice()
+
+	assert.Equal(t, float32(1), getStatsProgress(context.Background(), jobID, importMeta, nil))
+	assert.Equal(t, float32(1), getIndexBuildingProgress(context.Background(), jobID, importMeta, nil))
 }

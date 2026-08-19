@@ -47,6 +47,33 @@ type SingleCompactionPolicySuite struct {
 	singlePolicy *singleCompactionPolicy
 }
 
+// Sort compaction is what takes a flushed segment off the growing query path,
+// so its periodic trigger has to keep running with auto compaction off -- that
+// trigger is also the retry path a sort task falls back to once it exhausts
+// dataCoord.compaction.maxAttempts. Gating the ticker on the merge switch
+// alone made triggerOneCollection unreachable and stranded those segments.
+func (s *SingleCompactionPolicySuite) TestEnableFollowsConfiguration() {
+	oldSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("true")
+	defer func() {
+		Params.Reset(Params.DataCoordCfg.EnableAutoCompaction.Key)
+		Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
+	}()
+
+	Params.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, "false")
+	s.True(s.singlePolicy.Enable(), "the sort half must keep its ticker with auto compaction off")
+
+	Params.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, "true")
+	Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
+	s.True(s.singlePolicy.Enable(), "the merge half must keep its ticker with sort off -- and while it runs, the sweep's invisible half drains owed segments regardless of the sort switch")
+
+	// With both halves off the policy idles and owed segments wait, served
+	// meanwhile from the growing path -- the same state
+	// dataCoord.enableCompaction=false produces. Re-enabling either half
+	// resumes the drain.
+	Params.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, "false")
+	s.False(s.singlePolicy.Enable())
+}
+
 func (s *SingleCompactionPolicySuite) SetupTest() {
 	s.testLabel = &CompactionGroupLabel{
 		CollectionID: 1,
@@ -272,6 +299,54 @@ func (s *SingleCompactionPolicySuite) TestSegmentSortCompaction() {
 
 	sortView = s.singlePolicy.triggerSegmentSortCompaction(context.TODO(), 103)
 	s.Nil(sortView)
+}
+
+// The switch gates new sorting work, not owed work. A segment published
+// invisible has no other path to being served, so it is swept up with the
+// switch off; a visible unsorted segment is an optimization the operator just
+// declined, so it is not.
+func (s *SingleCompactionPolicySuite) TestSortSwitchGatesNewWorkNotOwedWork() {
+	ctx := context.Background()
+	oldSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
+	Params.Save(Params.DataCoordCfg.EnableAutoCompaction.Key, "false")
+	defer func() {
+		Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
+		Params.Reset(Params.DataCoordCfg.EnableAutoCompaction.Key)
+	}()
+
+	collID := int64(100)
+	s.handler.EXPECT().GetCollection(mock.Anything, mock.Anything).Return(&collectionInfo{
+		ID:     collID,
+		Schema: newTestSchema(),
+	}, nil)
+
+	segments := make(map[UniqueID]*SegmentInfo, 0)
+	// owed: published invisible, never sorted
+	segments[101] = buildTestSegment(101, collID, datapb.SegmentLevel_L1, 0, 10000, 1, false, true)
+	// new work: visible and unsorted -- what the switch declines
+	segments[102] = buildTestSegment(102, collID, datapb.SegmentLevel_L1, 0, 10000, 1, false, false)
+	segmentsInfo := &SegmentsInfo{
+		segments: segments,
+		secondaryIndexes: segmentInfoIndexes{
+			coll2Segments: map[UniqueID]map[UniqueID]*SegmentInfo{
+				collID: {101: segments[101], 102: segments[102]},
+			},
+		},
+	}
+	s.singlePolicy.meta = &meta{
+		compactionTaskMeta: newTestCompactionTaskMeta(s.T()),
+		segments:           segmentsInfo,
+	}
+
+	_, sortViews, _, err := s.singlePolicy.triggerOneCollection(ctx, collID, false)
+	s.NoError(err)
+	s.Require().Equal(1, len(sortViews), "exactly the owed segment, not the visible one")
+	s.EqualValues(101, sortViews[0].GetSegmentsView()[0].ID)
+
+	view := s.singlePolicy.triggerSegmentSortCompaction(ctx, 101)
+	s.NotNil(view, "the single-segment path must sort an owed segment too")
+	view = s.singlePolicy.triggerSegmentSortCompaction(ctx, 102)
+	s.Nil(view, "and decline new work while the switch is off")
 }
 
 func (s *SingleCompactionPolicySuite) TestTriggerOneCollectionSkipExternal() {

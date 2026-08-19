@@ -592,6 +592,21 @@ func enableSortCompaction() bool {
 	return paramtable.Get().DataCoordCfg.EnableSortCompaction.GetAsBool() && paramtable.Get().DataCoordCfg.EnableCompaction.GetAsBool()
 }
 
+// sortCompactionAllowed reports whether a sort compaction may be planned for
+// this segment right now. The switch gates only new work: a segment already
+// published invisible is owed a sort no switch can disown -- sorting is its
+// only path to being served -- while sorting a visible segment is an
+// optimization the switch controls.
+func sortCompactionAllowed(segment *SegmentInfo) bool {
+	return segment.GetIsInvisible() || enableSortCompaction()
+}
+
+// segmentAwaitsSort reports whether downstream work (indexing) should wait for
+// this segment's sorted replacement instead of taking the segment as it is.
+func segmentAwaitsSort(segment *SegmentInfo) bool {
+	return !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() && sortCompactionAllowed(segment)
+}
+
 // stringifyBinlogs is used for logging, it's not used for other purposes.
 func stringifyBinlogs(binlogs []*datapb.FieldBinlog) []string {
 	strs := make([]string, 0, len(binlogs))

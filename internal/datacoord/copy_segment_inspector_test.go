@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
@@ -342,6 +343,57 @@ func (s *CopySegmentInspectorSuite) TestProcessFailed_NoTargetSegment() {
 	s.NotPanics(func() {
 		s.inspector.processFailed(task)
 	})
+}
+
+func (s *CopySegmentInspectorSuite) TestReconcileReplanRetainsCleanupOwnerUntilTargetsAreDropped() {
+	ctx := context.Background()
+	const (
+		oldTaskID   = int64(1001)
+		newTaskID   = int64(1002)
+		oldTarget   = int64(101)
+		newTarget   = int64(102)
+		sourceID    = int64(1)
+		partitionID = int64(10)
+	)
+
+	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Times(2)
+	newTask := func(taskID, targetID int64, version int64) *copySegmentTask {
+		task := &copySegmentTask{tr: timerecord.NewTimeRecorder("task"), times: taskcommon.NewTimes()}
+		task.task.Store(&datapb.CopySegmentTask{
+			TaskId:       taskID,
+			JobId:        s.jobID,
+			CollectionId: s.collectionID,
+			TaskVersion:  version,
+			State:        datapb.CopySegmentTaskState_CopySegmentTaskPending,
+			IdMappings: []*datapb.CopySegmentIDMapping{{
+				SourceSegmentId: sourceID,
+				TargetSegmentId: targetID,
+				PartitionId:     partitionID,
+			}},
+		})
+		return task
+	}
+	s.Require().NoError(s.copyMeta.AddTask(ctx, newTask(oldTaskID, oldTarget, 0)))
+	s.Require().NoError(s.copyMeta.AddTask(ctx, newTask(newTaskID, newTarget, 1)))
+	s.meta.segments.SetSegment(oldTarget, NewSegmentInfo(&datapb.SegmentInfo{
+		ID: oldTarget, CollectionID: s.collectionID, PartitionID: partitionID,
+		State: commonpb.SegmentState_Importing,
+	}))
+
+	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(errors.New("etcd unavailable")).Once()
+	s.False(s.inspector.reconcileReplannedTasks(s.jobID),
+		"neither side may be scheduled while the old target still needs cleanup")
+	s.Require().NotNil(s.copyMeta.GetTask(ctx, oldTaskID),
+		"failed target cleanup must retain the only durable inventory")
+	s.Equal(commonpb.SegmentState_Importing, s.meta.GetSegment(ctx, oldTarget).GetState())
+
+	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Once()
+	s.catalog.EXPECT().DropCopySegmentTask(mock.Anything, oldTaskID).Return(nil).Once()
+	s.True(s.inspector.reconcileReplannedTasks(s.jobID),
+		"the replacement becomes schedulable only after cleanup and retirement")
+	s.Nil(s.copyMeta.GetTask(ctx, oldTaskID))
+	s.Require().NotNil(s.copyMeta.GetTask(ctx, newTaskID))
+	s.Equal(commonpb.SegmentState_Dropped, s.meta.GetSegment(ctx, oldTarget).GetState())
 }
 
 func (s *CopySegmentInspectorSuite) TestInspect_ProcessPendingAndFailedTasks() {

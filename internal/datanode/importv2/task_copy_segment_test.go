@@ -287,14 +287,15 @@ func TestCopySegmentTask_CleanupUsesTargetManager(t *testing.T) {
 
 	assert.Empty(t, task.(*CopySegmentTask).copiedFiles)
 	copyTask := manager.Get(task.GetTaskID()).(*CopySegmentTask)
+	// The inventory of what this attempt wrote is kept for diagnostics, but the
+	// task never deletes it: copy targets are a pure function of the target
+	// segment ID, so those keys belong just as much to whichever attempt
+	// replaces this one. DataCoord's GC reclaims them instead.
 	assert.Len(t, copyTask.copiedFiles, 1)
-	copyTask.CleanupCopiedFiles()
 
 	assert.Empty(t, sourceRemovedFiles)
-	assert.Len(t, targetRemovedFiles, 1)
-	assert.Len(t, targetRemovedFiles[0], 1)
+	assert.Empty(t, targetRemovedFiles)
 	assert.Len(t, copyCalls, 2)
-	assert.Equal(t, copyCalls[0].dstObject, targetRemovedFiles[0][0])
 }
 
 func TestCopySegmentTask_CopySingleSegmentAllowsManifestOnlyStorageV3(t *testing.T) {
@@ -869,7 +870,7 @@ func TestCopySegmentTaskGetSegmentResults(t *testing.T) {
 			},
 		}
 
-		mockManager.Update(task.GetTaskID(), UpdateSegmentResult(newResult))
+		mockManager.Update(task, UpdateSegmentResult(newResult))
 
 		// Verify update
 		updatedTask := mockManager.Get(task.GetTaskID()).(*CopySegmentTask)
@@ -905,14 +906,14 @@ func TestCopySegmentTaskStateManagement(t *testing.T) {
 	})
 
 	t.Run("update state to InProgress", func(t *testing.T) {
-		mockManager.Update(task.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_InProgress))
+		mockManager.Update(task, UpdateState(datapb.ImportTaskStateV2_InProgress))
 		updatedTask := mockManager.Get(task.GetTaskID())
 		assert.Equal(t, datapb.ImportTaskStateV2_InProgress, updatedTask.GetState())
 	})
 
 	t.Run("update state to Failed with reason", func(t *testing.T) {
 		reason := "test failure reason"
-		mockManager.Update(task.GetTaskID(),
+		mockManager.Update(task,
 			UpdateState(datapb.ImportTaskStateV2_Failed),
 			UpdateReason(reason))
 
@@ -922,7 +923,7 @@ func TestCopySegmentTaskStateManagement(t *testing.T) {
 	})
 
 	t.Run("update state to Completed", func(t *testing.T) {
-		mockManager.Update(task.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Completed))
+		mockManager.Update(task, UpdateState(datapb.ImportTaskStateV2_Completed))
 		updatedTask := mockManager.Get(task.GetTaskID())
 		assert.Equal(t, datapb.ImportTaskStateV2_Completed, updatedTask.GetState())
 	})
@@ -1401,13 +1402,13 @@ func TestCopySegmentTask_UpdateCopiedFiles(t *testing.T) {
 
 	t.Run("preserves files across manager clones", func(t *testing.T) {
 		manager, original := newTask()
-		manager.Update(original.GetTaskID(), UpdateCopiedFiles([]string{"10001", "10002"}))
+		manager.Update(original, UpdateCopiedFiles([]string{"10001", "10002"}))
 		firstSnapshot := manager.Get(original.GetTaskID()).(*CopySegmentTask)
 
 		assert.Empty(t, original.copiedFiles)
 		assert.Equal(t, []string{"10001", "10002"}, firstSnapshot.copiedFiles)
 
-		manager.Update(original.GetTaskID(),
+		manager.Update(original,
 			UpdateCopiedFiles([]string{"10003", "10004"}),
 			UpdateState(datapb.ImportTaskStateV2_Failed),
 		)
@@ -1425,107 +1426,13 @@ func TestCopySegmentTask_UpdateCopiedFiles(t *testing.T) {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
-				manager.Update(task.GetTaskID(), UpdateCopiedFiles([]string{fmt.Sprintf("file%d.log", id)}))
+				manager.Update(task, UpdateCopiedFiles([]string{fmt.Sprintf("file%d.log", id)}))
 			}(i)
 		}
 		wg.Wait()
 
 		latest := manager.Get(task.GetTaskID()).(*CopySegmentTask)
 		assert.Len(t, latest.copiedFiles, 10)
-	})
-}
-
-func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
-	newTask := func(targetCM storage.ChunkManager) (TaskManager, *CopySegmentTask) {
-		manager := NewTaskManager()
-		req := &datapb.CopySegmentRequest{
-			JobID:  100,
-			TaskID: 1000,
-			Targets: []*datapb.CopySegmentTarget{{
-				CollectionId: 444,
-				PartitionId:  555,
-				SegmentId:    666,
-			}},
-		}
-		task := NewCopySegmentTask(context.Background(), req, manager, nil, targetCM, nil, nil, "", "").(*CopySegmentTask)
-		manager.Add(task)
-		return manager, task
-	}
-
-	t.Run("cleanup with files", func(t *testing.T) {
-		targetCM := &copySegmentChunkManagerTarget{}
-		var removed []string
-		mockRemove := mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-			func(_ *copySegmentChunkManagerTarget, _ context.Context, files []string) error {
-				removed = append([]string(nil), files...)
-				return nil
-			},
-		).Build()
-		defer mockRemove.UnPatch()
-
-		manager, original := newTask(targetCM)
-		files := []string{
-			"files/insert_log/444/555/666/1/10001",
-			"files/insert_log/444/555/666/1/10002",
-			"files/insert_log/444/555/666/1/10003",
-		}
-		manager.Update(original.GetTaskID(), UpdateCopiedFiles(files))
-		task := manager.Get(original.GetTaskID()).(*CopySegmentTask)
-		task.CleanupCopiedFiles()
-
-		assert.Equal(t, files, removed)
-	})
-
-	t.Run("cleanup with no files", func(t *testing.T) {
-		targetCM := &copySegmentChunkManagerTarget{}
-		calls := 0
-		mockRemove := mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-			func(_ *copySegmentChunkManagerTarget, _ context.Context, _ []string) error {
-				calls++
-				return nil
-			},
-		).Build()
-		defer mockRemove.UnPatch()
-
-		_, task := newTask(targetCM)
-		task.CleanupCopiedFiles()
-
-		assert.Zero(t, calls)
-	})
-
-	t.Run("cleanup failure is logged but doesn't panic", func(t *testing.T) {
-		targetCM := &copySegmentChunkManagerTarget{}
-		mockRemove := mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).Return(errors.New("cleanup failed")).Build()
-		defer mockRemove.UnPatch()
-
-		manager, original := newTask(targetCM)
-		files := []string{"10001", "10002"}
-		manager.Update(original.GetTaskID(), UpdateCopiedFiles(files))
-		task := manager.Get(original.GetTaskID()).(*CopySegmentTask)
-		assert.NotPanics(t, func() {
-			task.CleanupCopiedFiles()
-		})
-	})
-
-	t.Run("cleanup is idempotent", func(t *testing.T) {
-		targetCM := &copySegmentChunkManagerTarget{}
-		calls := 0
-		mockRemove := mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-			func(_ *copySegmentChunkManagerTarget, _ context.Context, _ []string) error {
-				calls++
-				return nil
-			},
-		).Build()
-		defer mockRemove.UnPatch()
-
-		manager, original := newTask(targetCM)
-		files := []string{"10001", "10002"}
-		manager.Update(original.GetTaskID(), UpdateCopiedFiles(files))
-		task := manager.Get(original.GetTaskID()).(*CopySegmentTask)
-		task.CleanupCopiedFiles()
-		task.CleanupCopiedFiles()
-
-		assert.Equal(t, 2, calls)
 	})
 }
 

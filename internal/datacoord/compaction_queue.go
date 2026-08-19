@@ -101,6 +101,10 @@ type CompactionQueue struct {
 	prioritizer     Prioritizer
 	prioritizerName *string
 	capacity        int
+	// reservations count producers that have claimed queue capacity before
+	// persisting their task. Enqueue includes them in its capacity check, so a
+	// persisted task can always convert its reservation into a queue item.
+	reservations int
 }
 
 func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue {
@@ -115,12 +119,55 @@ func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue 
 func (q *CompactionQueue) Enqueue(t CompactionTask) error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if q.capacity > 0 && len(q.pq) >= q.capacity {
+	if q.capacity > 0 && len(q.pq)+q.reservations >= q.capacity {
 		return errFull
 	}
 
 	heap.Push(&q.pq, &Item[CompactionTask]{value: t, priority: q.prioritizer(t)})
 	return nil
+}
+
+// TryReserve atomically claims one queue slot for a producer that must persist
+// its task before publishing it to the queue. Without the reservation, another
+// producer can take the last slot between an is-full check and that store,
+// leaving the newly persisted task with no runtime owner.
+func (q *CompactionQueue) TryReserve() bool {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if q.capacity > 0 && len(q.pq)+q.reservations >= q.capacity {
+		return false
+	}
+	q.reservations++
+	return true
+}
+
+// ReleaseReservation returns capacity after a producer fails before its task
+// is persisted. The caller owns exactly one reservation.
+func (q *CompactionQueue) ReleaseReservation() {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if q.reservations > 0 {
+		q.reservations--
+	}
+}
+
+// EnqueueReserved publishes a task whose durable record already exists. The
+// reservation makes capacity failure impossible. If a future caller violates
+// that contract, fail open by accepting the durable task: exceeding the queue
+// limit is safer than leaving persisted work with no owner.
+func (q *CompactionQueue) EnqueueReserved(t CompactionTask) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	if q.reservations > 0 {
+		q.reservations--
+	}
+	heap.Push(&q.pq, &Item[CompactionTask]{value: t, priority: q.prioritizer(t)})
+}
+
+func (q *CompactionQueue) IsFull() bool {
+	q.lock.RLock()
+	defer q.lock.RUnlock()
+	return q.capacity > 0 && len(q.pq)+q.reservations >= q.capacity
 }
 
 func (q *CompactionQueue) Dequeue() (CompactionTask, error) {
@@ -132,6 +179,23 @@ func (q *CompactionQueue) Dequeue() (CompactionTask, error) {
 	}
 
 	item := heap.Pop(&q.pq).(*Item[CompactionTask])
+	return item.value, nil
+}
+
+// DequeueAndReserve removes one item while retaining its capacity claim. The
+// scheduler uses this while it decides whether the item is dispatchable: an
+// excluded task can be restored with EnqueueReserved without exposing its slot
+// to a concurrent producer. A dispatched task must release the reservation.
+func (q *CompactionQueue) DequeueAndReserve() (CompactionTask, error) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+
+	if len(q.pq) == 0 {
+		return nil, errNoSuchElement
+	}
+
+	item := heap.Pop(&q.pq).(*Item[CompactionTask])
+	q.reservations++
 	return item.value, nil
 }
 
@@ -192,11 +256,11 @@ func (q *CompactionQueue) Len() int {
 
 var (
 	DefaultPrioritizer Prioritizer = func(task CompactionTask) int {
-		return int(task.GetTaskProto().GetPlanID())
+		return int(task.GetTask().GetPlanID())
 	}
 
 	LevelPrioritizer Prioritizer = func(task CompactionTask) int {
-		switch task.GetTaskProto().GetType() {
+		switch task.GetTask().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction:
 			return 1
 		case datapb.CompactionType_MixCompaction:
@@ -211,7 +275,7 @@ var (
 	}
 
 	MixFirstPrioritizer Prioritizer = func(task CompactionTask) int {
-		switch task.GetTaskProto().GetType() {
+		switch task.GetTask().GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction:
 			return 10
 		case datapb.CompactionType_MixCompaction:

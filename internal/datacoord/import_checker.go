@@ -24,6 +24,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
@@ -237,21 +238,103 @@ func (c *importChecker) getLackFilesForPreImports(job ImportJob) []*internalpb.I
 	return lo.Values(lacks)
 }
 
-func (c *importChecker) getLackFilesForImports(job ImportJob) []*datapb.ImportFileStats {
-	preimports := c.importMeta.GetTaskBy(c.ctx, WithType(PreImportTaskType), WithJob(job.GetJobID()))
-	lacks := make(map[int64]*datapb.ImportFileStats, 0)
-	for _, t := range preimports {
-		for _, stat := range t.GetFileStats() {
-			lacks[stat.GetImportFile().GetId()] = stat
+// validateImportTaskSet verifies the publication boundary between PreImporting
+// and Importing. Import tasks are persisted one by one, followed by the job
+// state, so a restart can observe a complete task set while the job is still
+// PreImporting. File IDs alone are not sufficient to identify a complete plan:
+// duplicate, foreign, or stale file stats could otherwise hide a missing file.
+//
+// The returned files are precisely the preimport stats not covered by an
+// existing import task. An empty result is safe to use as the commit marker for
+// the already-persisted task plan.
+func validateImportTaskSet(job ImportJob, preimports, imports []ImportTask) ([]*datapb.ImportFileStats, error) {
+	jobFiles := make(map[int64]*internalpb.ImportFile, len(job.GetFiles()))
+	for _, file := range job.GetFiles() {
+		if file == nil {
+			return nil, merr.WrapErrImportSysFailedMsg("invalid import task plan: job %d contains a nil file", job.GetJobID())
+		}
+		if _, ok := jobFiles[file.GetId()]; ok {
+			return nil, merr.WrapErrImportSysFailedMsg(
+				"invalid import task plan: job %d contains duplicate file %d", job.GetJobID(), file.GetId())
+		}
+		jobFiles[file.GetId()] = file
+	}
+
+	expected := make(map[int64]*datapb.ImportFileStats, len(jobFiles))
+	for _, task := range preimports {
+		if task == nil {
+			return nil, merr.WrapErrImportSysFailedMsg("invalid import task plan: job %d contains a nil preimport task", job.GetJobID())
+		}
+		if task.GetCollectionID() != job.GetCollectionID() {
+			return nil, merr.WrapErrImportSysFailedMsg(
+				"invalid import task plan: preimport task %d belongs to collection %d, expected %d",
+				task.GetTaskID(), task.GetCollectionID(), job.GetCollectionID())
+		}
+		for _, stat := range task.GetFileStats() {
+			if stat == nil || stat.GetImportFile() == nil {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import task plan: preimport task %d contains nil file stats", task.GetTaskID())
+			}
+			fileID := stat.GetImportFile().GetId()
+			jobFile, ok := jobFiles[fileID]
+			if !ok || !proto.Equal(jobFile, stat.GetImportFile()) {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import task plan: preimport task %d contains unknown or stale file %d",
+					task.GetTaskID(), fileID)
+			}
+			if _, ok := expected[fileID]; ok {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import task plan: file %d appears in multiple preimport results", fileID)
+			}
+			expected[fileID] = stat
 		}
 	}
-	exists := c.importMeta.GetTaskBy(c.ctx, WithType(ImportTaskType), WithJob(job.GetJobID()))
-	for _, task := range exists {
-		for _, file := range task.GetFileStats() {
-			delete(lacks, file.GetImportFile().GetId())
+	if len(expected) != len(jobFiles) {
+		return nil, merr.WrapErrImportSysFailedMsg(
+			"invalid import task plan: preimport results cover %d of %d files", len(expected), len(jobFiles))
+	}
+
+	covered := make(map[int64]struct{}, len(expected))
+	for _, task := range imports {
+		if task == nil {
+			return nil, merr.WrapErrImportSysFailedMsg("invalid import task plan: job %d contains a nil import task", job.GetJobID())
+		}
+		if task.GetCollectionID() != job.GetCollectionID() {
+			return nil, merr.WrapErrImportSysFailedMsg(
+				"invalid import task plan: import task %d belongs to collection %d, expected %d",
+				task.GetTaskID(), task.GetCollectionID(), job.GetCollectionID())
+		}
+		if len(task.GetFileStats()) == 0 {
+			return nil, merr.WrapErrImportSysFailedMsg(
+				"invalid import task plan: import task %d contains no files", task.GetTaskID())
+		}
+		for _, stat := range task.GetFileStats() {
+			if stat == nil || stat.GetImportFile() == nil {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import task plan: import task %d contains nil file stats", task.GetTaskID())
+			}
+			fileID := stat.GetImportFile().GetId()
+			expectedStat, ok := expected[fileID]
+			if !ok || !proto.Equal(expectedStat, stat) {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import task plan: import task %d contains unknown or stale file stats for file %d",
+					task.GetTaskID(), fileID)
+			}
+			if _, ok := covered[fileID]; ok {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import task plan: file %d appears in multiple import tasks", fileID)
+			}
+			covered[fileID] = struct{}{}
 		}
 	}
-	return lo.Values(lacks)
+
+	lacks := make([]*datapb.ImportFileStats, 0, len(expected)-len(covered))
+	for fileID, stat := range expected {
+		if _, ok := covered[fileID]; !ok {
+			lacks = append(lacks, stat)
+		}
+	}
+	return lacks, nil
 }
 
 func (c *importChecker) checkPendingJob(job ImportJob) {
@@ -326,8 +409,21 @@ func (c *importChecker) checkPreImportingJob(job ImportJob) {
 		return
 	}
 
-	lacks := c.getLackFilesForImports(job)
-	if len(lacks) == 0 {
+	// A previous process may have persisted only part of this job's import
+	// tasks. Reject corrupt or historically mixed plans before creating tasks
+	// for the remaining files; NewImportTasks will inherit a valid existing
+	// plan across restart.
+	existingTasks := c.importMeta.GetTaskBy(c.ctx, WithType(ImportTaskType), WithJob(job.GetJobID()))
+	if _, err := importSortPlannedForJob(job, existingTasks); err != nil {
+		log.Warn(c.ctx, "invalid existing import sort plan", mlog.Err(err))
+		updateJobState(internalpb.ImportJobState_Failed, UpdateJobReason(err.Error()))
+		return
+	}
+
+	lacks, err := validateImportTaskSet(job, preimports, existingTasks)
+	if err != nil {
+		log.Warn(c.ctx, "invalid existing import task plan", mlog.Err(err))
+		updateJobState(internalpb.ImportJobState_Failed, UpdateJobReason(err.Error()))
 		return
 	}
 
@@ -335,6 +431,13 @@ func (c *importChecker) checkPreImportingJob(job ImportJob) {
 	if err != nil {
 		log.Warn(c.ctx, "import failed, disk quota exceeded", mlog.Err(err))
 		updateJobState(internalpb.ImportJobState_Failed, UpdateJobReason(err.Error()))
+		return
+	}
+	if len(lacks) == 0 {
+		// All import tasks may have been durably added before the final job write
+		// failed. Retrying that write is the idempotent recovery path: do not
+		// allocate another task or another set of segments.
+		updateJobState(internalpb.ImportJobState_Importing, UpdateRequestedDiskSize(requestSize))
 		return
 	}
 
@@ -389,9 +492,20 @@ func (c *importChecker) checkSortingJob(job ImportJob) {
 		log.Info(c.ctx, "import job stats done", mlog.String("state", state.String()), mlog.Duration("jobTimeCost/stats", statsDuration))
 	}
 
-	// Skip stats stage if not enable stats or is l0 import.
-	if !enableSortCompaction() ||
-		importutilv2.IsL0Import(job.GetOptions()) {
+	// Whether this job sorts is decided by its plan, not by the live switch:
+	// planning consulted the switch once (see AssignSegments' caller) and
+	// preallocated the sorted segment IDs if so. Reading the switch here
+	// instead would break both toggle directions mid-import -- off would
+	// complete the job on origin segments that were published invisible, and
+	// on would index into sorted IDs that were never allocated.
+	tasks := c.importMeta.GetTaskBy(c.ctx, WithType(ImportTaskType), WithJob(job.GetJobID()))
+	sortPlanned, err := importSortPlannedForJob(job, tasks)
+	if err != nil {
+		log.Warn(c.ctx, "invalid import sort plan", mlog.Err(err))
+		updateJobState(internalpb.ImportJobState_Failed, err.Error())
+		return
+	}
+	if !sortPlanned {
 		updateJobState(internalpb.ImportJobState_IndexBuilding, "")
 		return
 	}
@@ -401,7 +515,6 @@ func (c *importChecker) checkSortingJob(job ImportJob) {
 		taskCnt = 0
 		doneCnt = 0
 	)
-	tasks := c.importMeta.GetTaskBy(c.ctx, WithType(ImportTaskType), WithJob(job.GetJobID()))
 	for _, task := range tasks {
 		originSegmentIDs := task.(*importTask).GetSegmentIDs()
 		sortSegmentIDs := task.(*importTask).GetSortedSegmentIDs()
@@ -449,23 +562,97 @@ func (c *importChecker) checkSortingJob(job ImportJob) {
 	}
 }
 
+func (c *importChecker) getValidatedImportTargets(job ImportJob, tasks []ImportTask, sortPlanned bool) ([]int64, error) {
+	targetSegmentIDs := make([]int64, 0)
+	seen := make(map[int64]struct{})
+	for _, task := range tasks {
+		importTask := task.(*importTask)
+		originSegmentIDs := importTask.GetSegmentIDs()
+		selectedSegmentIDs := originSegmentIDs
+		if sortPlanned {
+			selectedSegmentIDs = importTask.GetSortedSegmentIDs()
+		}
+		for i, segmentID := range selectedSegmentIDs {
+			if _, ok := seen[segmentID]; ok {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import target plan: segment %d is selected more than once", segmentID)
+			}
+			seen[segmentID] = struct{}{}
+
+			segment := c.meta.GetSegment(c.ctx, segmentID)
+			if segment == nil {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import target plan: segment %d is missing", segmentID)
+			}
+			if !isSegmentHealthy(segment) {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import target plan: segment %d is unhealthy in state %s",
+					segmentID, segment.GetState().String())
+			}
+			if segment.GetCollectionID() != job.GetCollectionID() {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import target plan: segment %d belongs to collection %d, expected %d",
+					segmentID, segment.GetCollectionID(), job.GetCollectionID())
+			}
+			if len(job.GetPartitionIDs()) > 0 && !lo.Contains(job.GetPartitionIDs(), segment.GetPartitionID()) {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import target plan: segment %d belongs to partition %d outside job partitions %v",
+					segmentID, segment.GetPartitionID(), job.GetPartitionIDs())
+			}
+			if len(job.GetVchannels()) > 0 && !lo.Contains(job.GetVchannels(), segment.GetInsertChannel()) {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import target plan: segment %d belongs to channel %q outside job channels %v",
+					segmentID, segment.GetInsertChannel(), job.GetVchannels())
+			}
+			if !segment.GetIsImporting() {
+				return nil, merr.WrapErrImportSysFailedMsg(
+					"invalid import target plan: segment %d is already published", segmentID)
+			}
+			if sortPlanned {
+				originSegmentID := originSegmentIDs[i]
+				if !segment.GetIsSorted() || !lo.Contains(segment.GetCompactionFrom(), originSegmentID) {
+					return nil, merr.WrapErrImportSysFailedMsg(
+						"invalid import target plan: sorted segment %d does not derive from origin segment %d",
+						segmentID, originSegmentID)
+				}
+			}
+			targetSegmentIDs = append(targetSegmentIDs, segmentID)
+		}
+	}
+	if len(targetSegmentIDs) == 0 {
+		return nil, merr.WrapErrImportSysFailedMsg("invalid import target plan: job %d has no target segments", job.GetJobID())
+	}
+	return targetSegmentIDs, nil
+}
+
 func (c *importChecker) checkIndexBuildingJob(job ImportJob) {
 	log := mlog.With(mlog.FieldJobID(job.GetJobID()))
 	tasks := c.importMeta.GetTaskBy(c.ctx, WithType(ImportTaskType), WithJob(job.GetJobID()))
-	originSegmentIDs := lo.FlatMap(tasks, func(t ImportTask, _ int) []int64 {
-		return t.(*importTask).GetSegmentIDs()
-	})
-	statsSegmentIDs := lo.FlatMap(tasks, func(t ImportTask, _ int) []int64 {
-		return t.(*importTask).GetSortedSegmentIDs()
-	})
-
-	targetSegmentIDs := statsSegmentIDs
-	if !enableSortCompaction() {
-		targetSegmentIDs = originSegmentIDs
+	sortPlanned, err := importSortPlannedForJob(job, tasks)
+	if err != nil {
+		log.Warn(c.ctx, "invalid import sort plan", mlog.Err(err))
+		if updateErr := c.importMeta.UpdateJob(c.ctx, job.GetJobID(),
+			UpdateJobState(internalpb.ImportJobState_Failed), UpdateJobReason(err.Error())); updateErr != nil {
+			log.Warn(c.ctx, "failed to update invalid import job to Failed", mlog.Err(updateErr))
+		}
+		return
+	}
+	targetSegmentIDs, err := c.getValidatedImportTargets(job, tasks, sortPlanned)
+	if err != nil {
+		// Import completion persists origin metadata before task completion, and
+		// sorting persists its target before advancing the job here. A missing,
+		// dropped, foreign, or already-published target is therefore durable plan
+		// corruption rather than an eventually-ready index; fail immediately
+		// instead of waiting until the job timeout.
+		log.Warn(c.ctx, "invalid import target segments", mlog.Err(err))
+		if updateErr := c.importMeta.UpdateJob(c.ctx, job.GetJobID(),
+			UpdateJobState(internalpb.ImportJobState_Failed), UpdateJobReason(err.Error())); updateErr != nil {
+			log.Warn(c.ctx, "failed to update invalid import job to Failed", mlog.Err(updateErr))
+		}
+		return
 	}
 
-	healthySegments := c.meta.GetSegments(targetSegmentIDs, isSegmentHealthy)
-	unindexed := c.meta.indexMeta.GetUnindexedSegments(job.GetCollectionID(), healthySegments)
+	unindexed := c.meta.indexMeta.GetUnindexedSegments(job.GetCollectionID(), targetSegmentIDs)
 	if Params.DataCoordCfg.WaitForIndex.GetAsBool() && len(unindexed) > 0 && !importutilv2.IsL0Import(job.GetOptions()) {
 		for _, segmentID := range unindexed {
 			select {
@@ -484,7 +671,7 @@ func (c *importChecker) checkIndexBuildingJob(job ImportJob) {
 	// (is_importing=false) is cleared only by HandleCommitVchannel after the WAL
 	// commit fence is processed per vchannel; auto_commit=true jobs are then
 	// driven through the commit broadcast by checkUncommittedJob.
-	err := c.importMeta.UpdateJob(c.ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Uncommitted))
+	err = c.importMeta.UpdateJob(c.ctx, job.GetJobID(), UpdateJobState(internalpb.ImportJobState_Uncommitted))
 	if err != nil {
 		log.Warn(c.ctx, "failed to update job state to Uncommitted", mlog.Err(err))
 		return

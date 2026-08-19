@@ -181,6 +181,15 @@ type externalCollectionRefreshManager struct {
 	// at most one explore is in flight per jobID at any moment.
 	initMu           sync.Mutex
 	initJobsInFlight map[int64]struct{}
+
+	// schedulerOwnershipMu closes the enqueue/dispatch-vs-GC races. Once a
+	// terminal job enters gcDrainingJobs, no stale inspector snapshot may enqueue
+	// another wrapper and no already-popped scheduler future may start a worker
+	// callback. GC keeps the fence installed until DropJob succeeds and waits for
+	// jobCallbacksInFlight to reach zero before removing task metadata.
+	schedulerOwnershipMu sync.Mutex
+	gcDrainingJobs       map[int64]struct{}
+	jobCallbacksInFlight map[int64]int
 }
 
 // NewExternalCollectionRefreshManager creates a new external table refresh manager.
@@ -199,18 +208,20 @@ func NewExternalCollectionRefreshManager(
 	closeChan := make(chan struct{})
 
 	m := &externalCollectionRefreshManager{
-		ctx:              ctx,
-		mt:               mt,
-		scheduler:        scheduler,
-		allocator:        allocator,
-		cluster:          cluster,
-		refreshMeta:      refreshMeta,
-		collectionGetter: collectionGetter,
-		schemaUpdater:    schemaUpdater,
-		chunkManager:     chunkManager,
-		closeChan:        closeChan,
-		notifiedJobs:     make(map[int64]struct{}),
-		initJobsInFlight: make(map[int64]struct{}),
+		ctx:                  ctx,
+		mt:                   mt,
+		scheduler:            scheduler,
+		allocator:            allocator,
+		cluster:              cluster,
+		refreshMeta:          refreshMeta,
+		collectionGetter:     collectionGetter,
+		schemaUpdater:        schemaUpdater,
+		chunkManager:         chunkManager,
+		closeChan:            closeChan,
+		notifiedJobs:         make(map[int64]struct{}),
+		initJobsInFlight:     make(map[int64]struct{}),
+		gcDrainingJobs:       make(map[int64]struct{}),
+		jobCallbacksInFlight: make(map[int64]int),
 	}
 
 	// Create internal components with shared refreshMeta. The checker owns
@@ -224,7 +235,10 @@ func NewExternalCollectionRefreshManager(
 	// a job, preventing unbounded growth.
 	m.inspector = newRefreshInspector(ctx, refreshMeta, scheduler, closeChan)
 	m.checker = newRefreshChecker(ctx, refreshMeta, closeChan, m.handleJobFinished, m.applyFinishedJobSegments, m.handleJobFailed, m.forgetJob, m.ensureTasksForInitJob)
+	m.inspector.allocateTaskID = m.allocator.AllocID
 	m.inspector.wrapTask = m.wrapTask
+	m.inspector.enqueueTask = m.enqueueTask
+	m.checker.releaseJobTasks = m.releaseJobTasks
 
 	return m
 }
@@ -241,6 +255,14 @@ func (m *externalCollectionRefreshManager) forgetJob(jobID int64) {
 	_, alreadyCleaned := m.notifiedJobs[jobID]
 	delete(m.notifiedJobs, jobID)
 	m.notifiedMu.Unlock()
+
+	// DropJob has already removed the durable ownership root before this callback
+	// runs. Removing the process-local fence is therefore safe: enqueueTask also
+	// requires the job record to still exist.
+	m.schedulerOwnershipMu.Lock()
+	delete(m.gcDrainingJobs, jobID)
+	delete(m.jobCallbacksInFlight, jobID)
+	m.schedulerOwnershipMu.Unlock()
 
 	if alreadyCleaned {
 		return
@@ -485,7 +507,97 @@ func (m *externalCollectionRefreshManager) applyFinishedJobSegments(ctx context.
 func (m *externalCollectionRefreshManager) wrapTask(t *datapb.ExternalCollectionRefreshTask) *refreshExternalCollectionTask {
 	taskWrapper := newRefreshExternalCollectionTask(t, m.refreshMeta, m.mt, m.allocator)
 	taskWrapper.processFinishedJob = m.checker.processJobByID
+	taskWrapper.beginExecution = m.beginTaskExecution
+	taskWrapper.endExecution = m.endTaskExecution
 	return taskWrapper
+}
+
+// beginTaskExecution acquires a short process-local lease for one scheduler
+// callback. The lease is published before any metadata mutation or worker RPC,
+// so GC cannot remove the callback's ownership root while it is executing.
+func (m *externalCollectionRefreshManager) beginTaskExecution(jobID int64) bool {
+	m.schedulerOwnershipMu.Lock()
+	defer m.schedulerOwnershipMu.Unlock()
+
+	if m.jobCallbacksInFlight == nil {
+		m.jobCallbacksInFlight = make(map[int64]int)
+	}
+	if _, draining := m.gcDrainingJobs[jobID]; draining {
+		return false
+	}
+	job := m.refreshMeta.GetJob(jobID)
+	if isTerminalExternalRefreshJob(job) {
+		return false
+	}
+	m.jobCallbacksInFlight[jobID]++
+	return true
+}
+
+func (m *externalCollectionRefreshManager) endTaskExecution(jobID int64) {
+	m.schedulerOwnershipMu.Lock()
+	defer m.schedulerOwnershipMu.Unlock()
+
+	remaining := m.jobCallbacksInFlight[jobID] - 1
+	if remaining <= 0 {
+		delete(m.jobCallbacksInFlight, jobID)
+		return
+	}
+	m.jobCallbacksInFlight[jobID] = remaining
+}
+
+// enqueueTask publishes one external-refresh wrapper to the global scheduler
+// while holding the same job-level runtime fence that GC uses. A stale inspector
+// pass can therefore finish enqueueing before GC starts draining, or observe the
+// fence and stop; it cannot enqueue after the drain and recreate scheduler
+// ownership for metadata that is about to be removed.
+func (m *externalCollectionRefreshManager) enqueueTask(t *refreshExternalCollectionTask) bool {
+	if t == nil {
+		return false
+	}
+
+	jobID := t.GetJobId()
+	m.schedulerOwnershipMu.Lock()
+	defer m.schedulerOwnershipMu.Unlock()
+	if _, draining := m.gcDrainingJobs[jobID]; draining {
+		mlog.Info(m.ctx, "skip enqueue for external refresh job being garbage-collected",
+			mlog.FieldJobID(jobID),
+			mlog.FieldTaskID(t.GetTaskId()))
+		return false
+	}
+	if m.refreshMeta.GetJob(jobID) == nil {
+		mlog.Info(m.ctx, "skip enqueue for removed external refresh job",
+			mlog.FieldJobID(jobID),
+			mlog.FieldTaskID(t.GetTaskId()))
+		return false
+	}
+
+	m.scheduler.Enqueue(t)
+	return true
+}
+
+// releaseJobTasks transfers every scheduler-owned wrapper back to job GC.
+// checkGC may be reached synchronously from QueryTaskOnWorker while that same
+// task's scheduler key-lock is held. TryAbortAndRemoveTask therefore atomically
+// removes idle wrappers but defers busy owners to the next checker pass instead
+// of waiting and self-deadlocking. The enqueue fence is installed first and
+// retained on a partial drain or catalog failure.
+func (m *externalCollectionRefreshManager) releaseJobTasks(jobID int64) bool {
+	m.schedulerOwnershipMu.Lock()
+	if m.gcDrainingJobs == nil {
+		m.gcDrainingJobs = make(map[int64]struct{})
+	}
+	m.gcDrainingJobs[jobID] = struct{}{}
+	callbacksInFlight := m.jobCallbacksInFlight[jobID]
+	m.schedulerOwnershipMu.Unlock()
+
+	released := callbacksInFlight == 0
+	for _, refreshTask := range m.refreshMeta.GetTasksByJobID(jobID) {
+		taskID := refreshTask.GetTaskId()
+		if !m.scheduler.TryAbortAndRemoveTask(taskID) {
+			released = false
+		}
+	}
+	return released
 }
 
 // Start begins all internal component loops (inspector and checker).
@@ -801,7 +913,7 @@ func (m *externalCollectionRefreshManager) ensureTasksForInitJob(jobID int64) {
 
 		// Enqueue all created tasks for scheduling.
 		for _, t := range tasks {
-			m.scheduler.Enqueue(t)
+			m.enqueueTask(t)
 		}
 		log.Info(m.ctx, "async task creation completed",
 			mlog.Int("taskCount", len(tasks)))

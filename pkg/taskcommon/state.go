@@ -75,6 +75,13 @@ func FromCompactionState(s datapb.CompactionTaskState) State {
 		return Finished
 	case datapb.CompactionTaskState_failed:
 		return Failed
+	case datapb.CompactionTaskState_retrying:
+		// The attempt is over as far as the scheduler is concerned: the
+		// inspector owns the task from here, and the rebuild arrives as a
+		// separate task with its own ID. Reporting Retry instead would push
+		// this one back through the pending queue for a round it can no longer
+		// use, and leave its backoff entry behind.
+		return Failed
 	case datapb.CompactionTaskState_timeout:
 		return Retry
 	}

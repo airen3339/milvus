@@ -96,6 +96,26 @@ func NewPreImportTasks(fileGroups [][]*internalpb.ImportFile,
 func NewImportTasks(fileGroups [][]*datapb.ImportFileStats,
 	job ImportJob, alloc allocator.Allocator, meta *meta, importMeta ImportMeta, segmentMaxSize int,
 ) ([]ImportTask, error) {
+	// The sort decision is part of the job plan. Snapshot it before allocating
+	// anything so every task in this batch follows the same plan even if the
+	// configuration source changes while task construction is in progress.
+	// L0 imports contain deletes only and never run sort compaction.
+	sortPlanned := enableSortCompaction() && !importutilv2.IsL0Import(job.GetOptions())
+	// Task publication is not transactional across a DataCoord restart. If a
+	// previous process persisted only part of the job's tasks, continue that
+	// persisted plan instead of consulting a possibly different startup config
+	// for the remaining files.
+	if importMeta != nil {
+		existingTasks := importMeta.GetTaskBy(context.TODO(), WithJob(job.GetJobID()), WithType(ImportTaskType))
+		if len(existingTasks) > 0 {
+			existingSortPlanned, planErr := importSortPlannedForJob(job, existingTasks)
+			if planErr != nil {
+				return nil, planErr
+			}
+			sortPlanned = existingSortPlanned
+		}
+	}
+
 	idBegin, _, err := alloc.AllocN(int64(len(fileGroups)))
 	if err != nil {
 		return nil, err
@@ -119,12 +139,12 @@ func NewImportTasks(fileGroups [][]*datapb.ImportFileStats,
 			times:      taskcommon.NewTimes(),
 		}
 		task.task.Store(taskProto)
-		segments, err := AssignSegments(job, task, alloc, meta, int64(segmentMaxSize))
+		segments, err := assignSegments(job, task, alloc, meta, int64(segmentMaxSize), sortPlanned)
 		if err != nil {
 			return nil, err
 		}
 		taskProto.SegmentIDs = segments
-		if enableSortCompaction() {
+		if sortPlanned {
 			sortedSegIDBegin, _, err := alloc.AllocN(int64(len(segments)))
 			if err != nil {
 				return nil, err
@@ -160,6 +180,10 @@ func importUseLoonFFI(isL0Import bool) bool {
 }
 
 func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, meta *meta, segmentMaxSize int64) ([]int64, error) {
+	return assignSegments(job, task, alloc, meta, segmentMaxSize, false)
+}
+
+func assignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, meta *meta, segmentMaxSize int64, isInvisible bool) ([]int64, error) {
 	pkField, err := typeutil.GetPrimaryFieldSchema(job.GetSchema())
 	if err != nil {
 		return nil, err
@@ -192,9 +216,9 @@ func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, m
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		for size > 0 {
-			segmentInfo, err := AllocImportSegment(ctx, alloc, meta,
+			segmentInfo, err := allocImportSegment(ctx, alloc, meta,
 				task.GetJobID(), task.GetTaskID(), task.GetCollectionID(),
-				partitionID, vchannel, job.GetDataTs(), segmentLevel, storageVersion)
+				partitionID, vchannel, job.GetDataTs(), segmentLevel, storageVersion, isInvisible)
 			if err != nil {
 				return err
 			}
@@ -243,6 +267,21 @@ func AllocImportSegment(ctx context.Context,
 	level datapb.SegmentLevel,
 	storageVersion int64,
 ) (*SegmentInfo, error) {
+	return allocImportSegment(ctx, alloc, meta, jobID, taskID, collectionID, partitionID,
+		channelName, dataTimestamp, level, storageVersion, false)
+}
+
+func allocImportSegment(ctx context.Context,
+	alloc allocator.Allocator,
+	meta *meta,
+	jobID int64, taskID int64,
+	collectionID UniqueID, partitionID UniqueID,
+	channelName string,
+	dataTimestamp uint64,
+	level datapb.SegmentLevel,
+	storageVersion int64,
+	isInvisible bool,
+) (*SegmentInfo, error) {
 	id, err := alloc.AllocID(ctx)
 	if err != nil {
 		mlog.Error(ctx, "failed to alloc id for import segment", mlog.Err(err))
@@ -266,6 +305,7 @@ func AllocImportSegment(ctx context.Context,
 		Level:          level,
 		LastExpireTime: math.MaxUint64,
 		StorageVersion: storageVersion,
+		IsInvisible:    isInvisible,
 	}
 	segmentInfo.IsImporting = true
 	segment := NewSegmentInfo(segmentInfo)
@@ -525,16 +565,17 @@ func getImportingProgress(ctx context.Context, jobID int64, importMeta ImportMet
 }
 
 func getStatsProgress(ctx context.Context, jobID int64, importMeta ImportMeta, meta *meta) float32 {
-	if !enableSortCompaction() {
+	tasks := importMeta.GetTaskBy(ctx, WithJob(jobID), WithType(ImportTaskType))
+	sortPlanned, err := importSortPlannedForJob(importMeta.GetJob(ctx, jobID), tasks)
+	if err != nil {
+		return 0
+	}
+	if !sortPlanned {
 		return 1
 	}
-	tasks := importMeta.GetTaskBy(ctx, WithJob(jobID), WithType(ImportTaskType))
 	targetSegmentIDs := lo.FlatMap(tasks, func(t ImportTask, _ int) []int64 {
 		return t.(*importTask).GetSortedSegmentIDs()
 	})
-	if len(targetSegmentIDs) == 0 {
-		return 1
-	}
 	doneCnt := 0
 	for _, segID := range targetSegmentIDs {
 		seg := meta.GetHealthySegment(ctx, segID)
@@ -545,23 +586,97 @@ func getStatsProgress(ctx context.Context, jobID int64, importMeta ImportMeta, m
 	return float32(doneCnt) / float32(len(targetSegmentIDs))
 }
 
+// importSortPlanned validates and reports the persisted sort plan for a job.
+// Every non-empty task must either have no sorted targets, or have exactly one
+// target per origin; all non-empty tasks in one job must make the same choice.
+// Treating "any task has targets" as the plan would let mixed metadata reach
+// checkSortingJob's positional lookup and panic DataCoord.
+func concreteImportTasks(tasks []ImportTask) ([]*importTask, error) {
+	concreteTasks := make([]*importTask, 0, len(tasks))
+	for _, task := range tasks {
+		importTask, ok := task.(*importTask)
+		if !ok || importTask == nil {
+			return nil, merr.WrapErrImportSysFailedMsg(
+				"invalid import sort plan: task has invalid concrete type %T", task)
+		}
+		concreteTasks = append(concreteTasks, importTask)
+	}
+	return concreteTasks, nil
+}
+
+func importSortPlanned(tasks []ImportTask) (bool, error) {
+	concreteTasks, err := concreteImportTasks(tasks)
+	if err != nil {
+		return false, err
+	}
+
+	var planned, unplanned bool
+	for _, importTask := range concreteTasks {
+		originCount := len(importTask.GetSegmentIDs())
+		targetCount := len(importTask.GetSortedSegmentIDs())
+		if targetCount != 0 && targetCount != originCount {
+			return false, merr.WrapErrImportSysFailedMsg(
+				"invalid import sort plan: task %d has %d origin segments and %d sorted segments",
+				importTask.GetTaskID(), originCount, targetCount)
+		}
+		if originCount == 0 {
+			continue
+		}
+		if targetCount == 0 {
+			unplanned = true
+		} else {
+			planned = true
+		}
+	}
+	if planned && unplanned {
+		return false, merr.WrapErrImportSysFailedMsg("invalid import sort plan: job contains both sorted and unsorted tasks")
+	}
+	return planned, nil
+}
+
+// importSortPlannedForJob returns the effective persisted sort plan. L0 import
+// never has a sort stage: older binaries nevertheless populated
+// SortedSegmentIDs for L0 tasks whenever sort compaction was enabled, so those
+// IDs are legacy metadata rather than executable targets. Ignoring them here
+// keeps rolling-upgrade recovery on the real L0 origin segments and prevents
+// newly planned L0 origins from being published invisible.
+func importSortPlannedForJob(job ImportJob, tasks []ImportTask) (bool, error) {
+	if job != nil && importutilv2.IsL0Import(job.GetOptions()) {
+		// L0 ignores only the legacy sort-plan fields. Keep validating the
+		// concrete task values so callers can safely type-assert them after this
+		// function returns and corrupt metadata still fails closed.
+		if _, err := concreteImportTasks(tasks); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	return importSortPlanned(tasks)
+}
+
 func getIndexBuildingProgress(ctx context.Context, jobID int64, importMeta ImportMeta, meta *meta) float32 {
 	job := importMeta.GetJob(ctx, jobID)
+	if job != nil && importutilv2.IsL0Import(job.GetOptions()) {
+		return 1
+	}
 	if !Params.DataCoordCfg.WaitForIndex.GetAsBool() {
 		return 1
 	}
 	tasks := importMeta.GetTaskBy(ctx, WithJob(jobID), WithType(ImportTaskType))
+	sortPlanned, err := importSortPlannedForJob(job, tasks)
+	if err != nil {
+		return 0
+	}
 	originSegmentIDs := lo.FlatMap(tasks, func(t ImportTask, _ int) []int64 {
 		return t.(*importTask).GetSegmentIDs()
-	})
-	targetSegmentIDs := lo.FlatMap(tasks, func(t ImportTask, _ int) []int64 {
-		return t.(*importTask).GetSortedSegmentIDs()
 	})
 	if len(originSegmentIDs) == 0 {
 		return 1
 	}
-	if !enableSortCompaction() {
-		targetSegmentIDs = originSegmentIDs
+	targetSegmentIDs := originSegmentIDs
+	if sortPlanned {
+		targetSegmentIDs = lo.FlatMap(tasks, func(t ImportTask, _ int) []int64 {
+			return t.(*importTask).GetSortedSegmentIDs()
+		})
 	}
 	unindexed := meta.indexMeta.GetUnindexedSegments(job.GetCollectionID(), targetSegmentIDs)
 	return float32(len(targetSegmentIDs)-len(unindexed)) / float32(len(targetSegmentIDs))

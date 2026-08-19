@@ -83,6 +83,10 @@ type externalCollectionRefreshChecker struct {
 	// MUST be non-blocking — the manager's implementation dedups concurrent
 	// invocations and runs the actual work in a background goroutine.
 	onInitJobPending func(jobID int64)
+	// releaseJobTasks establishes the scheduler-to-GC ownership handoff. It
+	// returns false while any wrapper is inside a worker callback, in which case
+	// this checker pass must retain both job and task metadata and retry later.
+	releaseJobTasks func(jobID int64) bool
 }
 
 func newRefreshChecker(
@@ -480,6 +484,17 @@ func (c *externalCollectionRefreshChecker) checkGC(job *datapb.ExternalCollectio
 			mlog.FieldCollectionID(job.GetCollectionId()),
 			mlog.Duration("age", age),
 			mlog.Duration("retention", retention))
+
+		// A task wrapper may still be owned by the global scheduler even though a
+		// sibling already made the job terminal. Drain that runtime ownership before
+		// removing the metadata its callbacks need. The callback is non-blocking for
+		// busy task locks, which also avoids self-deadlock when this path is reached
+		// synchronously from QueryTaskOnWorker.
+		if c.releaseJobTasks != nil && !c.releaseJobTasks(job.GetJobId()) {
+			mlog.Info(c.ctx, "external collection job GC waiting for scheduler task ownership",
+				mlog.FieldJobID(job.GetJobId()))
+			return
+		}
 
 		// DropJob drops job and associated tasks. No in-loop retry: checkGC runs periodically,
 		// so the next tick will naturally retry if etcd was temporarily unavailable.

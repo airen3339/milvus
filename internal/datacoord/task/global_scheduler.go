@@ -39,6 +39,22 @@ const NullNodeID = -1
 type GlobalScheduler interface {
 	Enqueue(task Task)
 	AbortAndRemoveTask(taskID int64)
+	// TryAbortAndRemoveTask atomically relinquishes scheduler ownership without
+	// waiting for a task callback that already holds the per-task lock. It is
+	// used by metadata GC paths that may themselves be running inside such a
+	// callback and therefore must defer instead of self-deadlocking.
+	TryAbortAndRemoveTask(taskID int64) bool
+
+	// Finalize hands ownership of a task back to its owner. The task is removed
+	// from dispatch first -- so no further worker callback can be issued for it
+	// -- and fn then runs under the same per-task lock that guards those
+	// callbacks, waiting for any in-flight one to drain. Use it to run terminal
+	// work (cleanup) that must not interleave with the worker callbacks.
+	Finalize(taskID int64, fn func())
+
+	// TryUpdate runs fn under the per-task lock without waiting, reporting
+	// whether it ran. Use it from a loop that must not block on a worker RPC.
+	TryUpdate(taskID int64, fn func()) bool
 
 	Start()
 	Stop()
@@ -127,16 +143,146 @@ func (s *globalTaskScheduler) Enqueue(task Task) {
 }
 
 func (s *globalTaskScheduler) AbortAndRemoveTask(taskID int64) {
+	// Ownership under the lock, worker RPCs after it -- the same rule
+	// TryAbortAndRemoveTask follows, and for the same reason: a node that has
+	// stopped answering must not hold this key for a full request timeout while
+	// another caller waits on Finalize or check().
+	removed := make([]Task, 0, 2)
 	s.mu.Lock(taskID)
-	defer s.mu.Unlock(taskID)
 	if task, ok := s.runningTasks.GetAndRemove(taskID); ok {
-		task.DropTaskOnWorker(s.cluster)
+		removed = append(removed, task)
 	}
 	if task := s.pendingTasks.Get(taskID); task != nil {
-		task.DropTaskOnWorker(s.cluster)
 		s.pendingTasks.Remove(taskID)
+		removed = append(removed, task)
 	}
 	s.backoffs.Remove(taskID)
+	s.mu.Unlock(taskID)
+
+	for _, task := range removed {
+		task.DropTaskOnWorker(s.cluster)
+	}
+}
+
+func (s *globalTaskScheduler) TryAbortAndRemoveTask(taskID int64) bool {
+	if !s.mu.TryLock(taskID) {
+		return false
+	}
+
+	// Scheduler ownership is removed while holding the task lock. Worker RPCs
+	// happen after unlock: they are best-effort cleanup and must not extend the
+	// critical section or block an unrelated final state publication.
+	removed := make([]Task, 0, 2)
+	if task, ok := s.runningTasks.GetAndRemove(taskID); ok {
+		removed = append(removed, task)
+	}
+	if task := s.pendingTasks.Get(taskID); task != nil {
+		s.pendingTasks.Remove(taskID)
+		removed = append(removed, task)
+	}
+	s.backoffs.Remove(taskID)
+	s.mu.Unlock(taskID)
+
+	for _, task := range removed {
+		task.DropTaskOnWorker(s.cluster)
+	}
+	return true
+}
+
+func (s *globalTaskScheduler) Finalize(taskID int64, fn func()) {
+	s.mu.Lock(taskID)
+	defer s.mu.Unlock(taskID)
+	// Remove under the lock, never before it. A dispatch that already popped the
+	// task holds the lock and re-inserts it into pendingTasks or runningTasks as
+	// its last act, so a removal done earlier would simply be undone. Holding
+	// the lock means no such dispatch is in flight, and one that is still queued
+	// behind us will find the task already terminal and drop it.
+	s.runningTasks.Remove(taskID)
+	s.pendingTasks.Remove(taskID)
+	s.backoffs.Remove(taskID)
+	fn()
+}
+
+func (s *globalTaskScheduler) TryUpdate(taskID int64, fn func()) bool {
+	if !s.mu.TryLock(taskID) {
+		return false
+	}
+	defer s.mu.Unlock(taskID)
+	fn()
+	return true
+}
+
+// createUnderTaskLock and queryUnderTaskLock both report the worker drop back to
+// their caller instead of sending it, and that is the whole point: scheduler
+// ownership is relinquished under the per-task lock, the drop goes out after the
+// unlock. The drop is a best-effort RPC bounded only by
+// dataCoord.requestTimeoutSeconds, so sending it inside the critical section
+// would let a node that stopped answering hold the lock for a second full
+// timeout on top of the one its query already spent -- stalling the Finalize
+// that cleanup waits on, and with it the cleanup slot and channel exclusion
+// Finalize is holding. TryAbortAndRemoveTask follows the same rule. Nothing can
+// adopt the task in that window: ownership is already gone, and a rebuild
+// arrives under a fresh task ID.
+
+// createUnderTaskLock dispatches one pending task and reports whether the
+// caller must drop it on the worker afterwards.
+func (s *globalTaskScheduler) createUnderTaskLock(task Task, nodeID int64) bool {
+	// Exclusive, not shared: this is the only thing serializing the mutations a
+	// task's callbacks make to its own state.
+	s.mu.Lock(task.GetTaskID())
+	defer s.mu.Unlock(task.GetTaskID())
+	mlog.Info(s.ctx, "processing task...", WrapTaskLog(task)...)
+	if task.GetTaskState() != taskcommon.Init {
+		return false
+	}
+	task.CreateTaskOnWorker(nodeID, s.cluster)
+	switch task.GetTaskState() {
+	case taskcommon.Init, taskcommon.Retry:
+		s.recordTaskFailure(task)
+		s.pendingTasks.Push(task)
+	case taskcommon.InProgress:
+		// The task was accepted by the worker and is now in flight. Any
+		// accumulated failure count is intentionally kept: reaching InProgress
+		// only means a slot happened to be free, not that the cause of earlier
+		// failures is gone. If the task fails again the backoff must keep
+		// escalating rather than restart from scratch. The entry is cleared only
+		// on a terminal state (here and in checkUnderTaskLock).
+		task.SetTaskTime(taskcommon.TimeStart, time.Now())
+		s.runningTasks.Insert(task.GetTaskID(), task)
+	case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
+		// CreateTaskOnWorker can drive a task straight to a terminal state (e.g.
+		// missing meta, unhealthy segment, estimation failure, or an accepted
+		// create whose response was lost). Such a task never enters runningTasks,
+		// so the check loop cannot run its normal terminal cleanup -- the drop
+		// below covers it, which matters most for ambiguous create outcomes.
+		task.SetTaskTime(taskcommon.TimeEnd, time.Now())
+		s.backoffs.Remove(task.GetTaskID())
+		return true
+	}
+	return false
+}
+
+// queryUnderTaskLock polls one running task and reports whether the caller must
+// drop it on the worker afterwards.
+func (s *globalTaskScheduler) queryUnderTaskLock(task Task) bool {
+	s.mu.Lock(task.GetTaskID())
+	defer s.mu.Unlock(task.GetTaskID())
+	task.QueryTaskOnWorker(s.cluster)
+	switch task.GetTaskState() {
+	case taskcommon.None:
+		s.runningTasks.Remove(task.GetTaskID())
+		s.backoffs.Remove(task.GetTaskID())
+	case taskcommon.Init, taskcommon.Retry:
+		s.recordTaskFailure(task)
+		s.runningTasks.Remove(task.GetTaskID())
+		s.pendingTasks.Push(task)
+	case taskcommon.Finished, taskcommon.Failed:
+		task.SetTaskTime(taskcommon.TimeEnd, time.Now())
+		s.runningTasks.Remove(task.GetTaskID())
+		s.backoffs.Remove(task.GetTaskID())
+		return true
+	}
+	return false
 }
 
 func (s *globalTaskScheduler) Start() {
@@ -343,35 +489,8 @@ func (s *globalTaskScheduler) schedule() {
 			break
 		}
 		future := s.execPool.Submit(func() (struct{}, error) {
-			s.mu.RLock(task.GetTaskID())
-			defer s.mu.RUnlock(task.GetTaskID())
-			mlog.Info(s.ctx, "processing task...", WrapTaskLog(task)...)
-			if task.GetTaskState() == taskcommon.Init {
-				task.CreateTaskOnWorker(nodeID, s.cluster)
-				switch task.GetTaskState() {
-				case taskcommon.Init, taskcommon.Retry:
-					s.recordTaskFailure(task)
-					s.pendingTasks.Push(task)
-				case taskcommon.InProgress:
-					// The task was accepted by the worker and is now in flight.
-					// Any accumulated failure count is intentionally kept: reaching
-					// InProgress only means a slot happened to be free, not that the
-					// cause of earlier failures is gone. If the task fails again the
-					// backoff must keep escalating rather than restart from scratch.
-					// The entry is cleared only on a terminal state (here and in
-					// check()).
-					task.SetTaskTime(taskcommon.TimeStart, time.Now())
-					s.runningTasks.Insert(task.GetTaskID(), task)
-				case taskcommon.None, taskcommon.Finished, taskcommon.Failed:
-					// CreateTaskOnWorker can drive a task straight to a terminal
-					// state (e.g. missing meta, unhealthy segment, estimation
-					// failure). Such a task leaves the scheduler without ever
-					// entering runningTasks, so check()'s terminal-state cleanup
-					// never runs. Drop the backoff entry here; otherwise it would
-					// leak until datacoord restarts and grow without bound under
-					// the very failure storms this backoff exists to relieve.
-					s.backoffs.Remove(task.GetTaskID())
-				}
+			if s.createUnderTaskLock(task, nodeID) {
+				task.DropTaskOnWorker(s.cluster)
 			}
 			return struct{}{}, nil
 		})
@@ -393,22 +512,8 @@ func (s *globalTaskScheduler) check() {
 	futures := make([]*conc.Future[struct{}], 0, len(tasks))
 	for _, task := range tasks {
 		future := s.checkPool.Submit(func() (struct{}, error) {
-			s.mu.RLock(task.GetTaskID())
-			defer s.mu.RUnlock(task.GetTaskID())
-			task.QueryTaskOnWorker(s.cluster)
-			switch task.GetTaskState() {
-			case taskcommon.None:
-				s.runningTasks.Remove(task.GetTaskID())
-				s.backoffs.Remove(task.GetTaskID())
-			case taskcommon.Init, taskcommon.Retry:
-				s.recordTaskFailure(task)
-				s.runningTasks.Remove(task.GetTaskID())
-				s.pendingTasks.Push(task)
-			case taskcommon.Finished, taskcommon.Failed:
-				task.SetTaskTime(taskcommon.TimeEnd, time.Now())
+			if s.queryUnderTaskLock(task) {
 				task.DropTaskOnWorker(s.cluster)
-				s.runningTasks.Remove(task.GetTaskID())
-				s.backoffs.Remove(task.GetTaskID())
 			}
 			return struct{}{}, nil
 		})

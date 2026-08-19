@@ -1410,8 +1410,8 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		})
 		assert.NoError(t, err)
 
-		paramtable.Get().Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
-		defer paramtable.Get().Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
+		oldSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
+		defer Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
 
 		sResp, err := svr.SaveBinlogPaths(context.TODO(), binlogReq)
 		assert.NoError(t, err)
@@ -1477,8 +1477,8 @@ func TestGetRecoveryInfoV2(t *testing.T) {
 		})
 		assert.NoError(t, err)
 
-		paramtable.Get().Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
-		defer paramtable.Get().Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
+		oldSort := Params.DataCoordCfg.EnableSortCompaction.SwapTempValue("false")
+		defer Params.DataCoordCfg.EnableSortCompaction.SwapTempValue(oldSort)
 
 		sResp, err := svr.SaveBinlogPaths(context.TODO(), binlogReq)
 		assert.NoError(t, err)

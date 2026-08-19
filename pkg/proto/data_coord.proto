@@ -1490,6 +1490,11 @@ enum CompactionTaskState {
   cleaned = 8;
   meta_saved = 9;
   statistic = 10;
+  // This attempt ended without succeeding and the work is owed a rebuild under
+  // a fresh plan ID. Terminal for the attempt, not for the trigger: cleanup
+  // releases the inputs and then replans. `failed` is the outcome instead once
+  // dataCoord.compaction.maxAttempts is spent.
+  retrying = 11;
 }
 
 enum TargetState {

@@ -72,6 +72,46 @@ func TestCompactionExecutor(t *testing.T) {
 		assert.Equal(t, 1, len(ex.taskCh))
 	})
 
+	t.Run("Test_SweepTerminalTasks", func(t *testing.T) {
+		// DropCompaction is best-effort: sent once, never retried, and it can
+		// miss entirely (node briefly unreachable, drop outran the create,
+		// DataCoord dropped the record without sending one). This sweep is what
+		// keeps such an entry from staying resident until the process restarts.
+		ex := NewExecutor()
+
+		mockC := NewMockCompactor(t)
+		mockC.EXPECT().GetPlanID().Return(int64(1)).Maybe()
+		mockC.EXPECT().GetSlotUsage().Return(int64(8)).Maybe()
+		mockC.EXPECT().GetChannelName().Return("ch1").Maybe()
+
+		succeed, err := ex.Enqueue(mockC)
+		assert.True(t, succeed)
+		assert.NoError(t, err)
+
+		// An executing entry is never swept, however old: its compactor is
+		// still running and completeTask still needs it.
+		ex.mu.Lock()
+		ex.tasks[1].finishedAt = time.Now().Add(-2 * terminalTaskTTL)
+		ex.mu.Unlock()
+		ex.sweepTerminalTasks(context.Background())
+		assert.Contains(t, ex.tasks, int64(1), "an executing task must never be swept")
+
+		// A terminal entry within the TTL still belongs to whoever may collect it.
+		ex.mu.Lock()
+		ex.tasks[1].state = datapb.CompactionTaskState_completed
+		ex.tasks[1].finishedAt = time.Now()
+		ex.mu.Unlock()
+		ex.sweepTerminalTasks(context.Background())
+		assert.Contains(t, ex.tasks, int64(1), "a fresh terminal task is still collectable")
+
+		// Past the TTL nothing is going to collect it.
+		ex.mu.Lock()
+		ex.tasks[1].finishedAt = time.Now().Add(-2 * terminalTaskTTL)
+		ex.mu.Unlock()
+		ex.sweepTerminalTasks(context.Background())
+		assert.NotContains(t, ex.tasks, int64(1), "an uncollected terminal task must be reclaimed")
+	})
+
 	t.Run("Test_Slots_NotBlocked_WhenEnqueueWaitsOnFullQueue", func(t *testing.T) {
 		ex := NewExecutor()
 		for i := 0; i < cap(ex.taskCh); i++ {
@@ -293,6 +333,60 @@ func TestCompactionExecutor(t *testing.T) {
 
 		_, exists := ex.tasks[2]
 		assert.True(t, exists)
+	})
+
+	t.Run("Test_RemoveTask_DeferredUntilExecutingTaskFinishes", func(t *testing.T) {
+		// DropTask reports success even for a task the node is still running, so
+		// DataCoord never asks again. The request must therefore be remembered and
+		// honored at completion, or the entry -- result binlogs included -- stays
+		// resident until this DataNode restarts.
+		ex := NewExecutor()
+
+		mockCompactor := NewMockCompactor(t)
+		mockCompactor.EXPECT().GetChannelName().Return("ch1").Maybe()
+		mockCompactor.EXPECT().GetSlotUsage().Return(int64(8)).Maybe()
+		mockCompactor.EXPECT().GetCompactionType().Return(datapb.CompactionType_MixCompaction).Maybe()
+		mockCompactor.EXPECT().Complete().Return().Once()
+		mockCompactor.EXPECT().GetStorageConfig().Return(nil).Maybe()
+
+		ex.tasks[1] = &taskState{
+			compactor: mockCompactor,
+			state:     datapb.CompactionTaskState_executing,
+		}
+		ex.usingSlots = 8
+
+		ex.RemoveTask(1)
+		require.Len(t, ex.tasks, 1, "an executing task cannot be removed yet")
+		assert.True(t, ex.tasks[1].dropped, "the drop request must be recorded, not discarded")
+
+		ex.completeTask(1, &datapb.CompactionPlanResult{PlanID: 1})
+
+		_, exists := ex.tasks[1]
+		assert.False(t, exists, "a dropped task must be removed once it finishes")
+		assert.Equal(t, int64(0), ex.Slots(), "its slots must still be returned exactly once")
+	})
+
+	t.Run("Test_CompleteTask_KeepsEntryWhenNotDropped", func(t *testing.T) {
+		// Without a drop request the entry must survive completion: DataCoord
+		// still has to fetch the result through QueryTask.
+		ex := NewExecutor()
+
+		mockCompactor := NewMockCompactor(t)
+		mockCompactor.EXPECT().GetSlotUsage().Return(int64(8)).Maybe()
+		mockCompactor.EXPECT().GetCompactionType().Return(datapb.CompactionType_MixCompaction).Maybe()
+		mockCompactor.EXPECT().Complete().Return().Once()
+		mockCompactor.EXPECT().GetStorageConfig().Return(nil).Maybe()
+
+		ex.tasks[1] = &taskState{
+			compactor: mockCompactor,
+			state:     datapb.CompactionTaskState_executing,
+		}
+		ex.usingSlots = 8
+
+		ex.completeTask(1, &datapb.CompactionPlanResult{PlanID: 1})
+
+		require.Len(t, ex.tasks, 1, "the result must remain fetchable until dropped")
+		assert.Equal(t, datapb.CompactionTaskState_completed, ex.tasks[1].state)
 	})
 
 	t.Run("Test_GetResults_SinglePlan", func(t *testing.T) {

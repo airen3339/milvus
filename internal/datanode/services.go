@@ -240,6 +240,13 @@ func (node *DataNode) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsRe
 
 // CompactionV2 handles compaction request from DataCoord
 // returns status as long as compaction task enqueued or invalid
+// CompactionV2 accepts a compaction plan and enqueues it.
+//
+// Every rejection before the plan reaches the executor is reported through the
+// returned Status with a nil error. A non-nil error would reach DataCoord as a
+// transport failure, indistinguishable from a lost response, and DataCoord would
+// have to assume the plan might be running here -- holding the task until its
+// execution budget expires instead of re-dispatching immediately.
 func (node *DataNode) CompactionV2(ctx context.Context, req *datapb.CompactionPlan) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		mlog.Warn(context.TODO(), "DataNode.Compaction failed", mlog.Int64("nodeId", node.GetNodeID()), mlog.Err(err))
@@ -266,16 +273,16 @@ func (node *DataNode) CompactionV2(ctx context.Context, req *datapb.CompactionPl
 	taskCtx := tracer.Propagate(ctx, node.ctx)
 	compactionParams, err := compaction.ParseParamsFromJSON(req.GetJsonParams())
 	if err != nil {
-		return merr.Status(err), err
+		return merr.Status(err), nil
 	}
-	cm, err := node.storageFactory.NewChunkManager(node.ctx, compactionParams.StorageConfig)
+	cm, err := node.storageFactory.NewChunkManager(ctx, compactionParams.StorageConfig)
 	if err != nil {
 		mlog.Error(context.TODO(), "create chunk manager failed",
 			mlog.String("bucket", compactionParams.StorageConfig.GetBucketName()),
 			mlog.String("ROOTPATH", compactionParams.StorageConfig.GetRootPath()),
 			mlog.Err(err),
 		)
-		return merr.Status(err), err
+		return merr.Status(err), nil
 	}
 	var task compactor.Compactor
 	binlogIO := io.NewBinlogIO(cm)
@@ -295,13 +302,13 @@ func (node *DataNode) CompactionV2(ctx context.Context, req *datapb.CompactionPl
 		}
 		pk, err := typeutil.GetPrimaryFieldSchema(req.GetSchema())
 		if err != nil {
-			return merr.Status(err), err
+			return merr.Status(err), nil
 		}
 		sortFields := []int64{pk.GetFieldID()}
 		if namespaceEnabled {
 			partitionKey, err := typeutil.GetPartitionKeyFieldSchema(req.GetSchema())
 			if err != nil {
-				return merr.Status(err), err
+				return merr.Status(err), nil
 			}
 			sortFields = append([]int64{partitionKey.GetFieldID()}, sortFields...)
 		}
@@ -321,12 +328,12 @@ func (node *DataNode) CompactionV2(ctx context.Context, req *datapb.CompactionPl
 			var sortFields []int64
 			partitionKey, err := typeutil.GetPartitionKeyFieldSchema(req.GetSchema())
 			if err != nil {
-				return merr.Status(err), err
+				return merr.Status(err), nil
 			}
 			sortFields = append(sortFields, partitionKey.GetFieldID())
 			pk, err := typeutil.GetPrimaryFieldSchema(req.GetSchema())
 			if err != nil {
-				return merr.Status(err), err
+				return merr.Status(err), nil
 			}
 			sortFields = append(sortFields, pk.GetFieldID())
 			task = compactor.NewNamespaceCompactor(taskCtx, req, binlogIO, cm, compactionParams, sortFields)
@@ -344,13 +351,13 @@ func (node *DataNode) CompactionV2(ctx context.Context, req *datapb.CompactionPl
 		}
 		pk, err := typeutil.GetPrimaryFieldSchema(req.GetSchema())
 		if err != nil {
-			return merr.Status(err), err
+			return merr.Status(err), nil
 		}
 		sortFields := []int64{pk.GetFieldID()}
 		if namespaceEnabled {
 			partitionKey, err := typeutil.GetPartitionKeyFieldSchema(req.GetSchema())
 			if err != nil {
-				return merr.Status(err), err
+				return merr.Status(err), nil
 			}
 			sortFields = append([]int64{partitionKey.GetFieldID()}, sortFields...)
 		}
@@ -427,7 +434,7 @@ func (node *DataNode) PreImport(ctx context.Context, req *datapb.PreImportReques
 		return merr.Status(err), nil
 	}
 
-	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
+	cm, err := node.storageFactory.NewChunkManager(ctx, req.GetStorageConfig())
 	if err != nil {
 		mlog.Error(ctx, "create chunk manager failed", mlog.String("bucket", req.GetStorageConfig().GetBucketName()),
 			mlog.Err(err),
@@ -454,7 +461,7 @@ func (node *DataNode) ImportV2(ctx context.Context, req *datapb.ImportRequest) (
 		return merr.Status(err), nil
 	}
 
-	cm, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
+	cm, err := node.storageFactory.NewChunkManager(ctx, req.GetStorageConfig())
 	if err != nil {
 		mlog.Error(ctx, "create chunk manager failed", mlog.String("bucket", req.GetStorageConfig().GetBucketName()),
 			mlog.Err(err),
@@ -586,7 +593,7 @@ func (node *DataNode) CopySegment(ctx context.Context, req *datapb.CopySegmentRe
 		return merr.Status(err), nil
 	}
 
-	targetCM, err := node.storageFactory.NewChunkManager(node.ctx, req.GetStorageConfig())
+	targetCM, err := node.storageFactory.NewChunkManager(ctx, req.GetStorageConfig())
 	if err != nil {
 		mlog.Error(ctx, "create chunk manager failed",
 			mlog.String("bucket", req.GetStorageConfig().GetBucketName()),
@@ -701,24 +708,13 @@ func (node *DataNode) DropCopySegment(ctx context.Context, req *datapb.DropCopyS
 		return merr.Status(err), nil
 	}
 
-	// Check task state before removal
-	task := node.importTaskMgr.Get(req.GetTaskID())
-	if task != nil {
-		// If the task is a failed CopySegmentTask, cleanup copied files
-		if copyTask, ok := task.(*importv2.CopySegmentTask); ok {
-			taskState := copyTask.GetState()
-			if taskState == datapb.ImportTaskStateV2_Failed {
-				mlog.Info(context.TODO(), "task failed, triggering cleanup of copied files",
-					mlog.String("state", taskState.String()),
-					mlog.String("reason", copyTask.GetReason()))
-
-				// Call task's cleanup method
-				copyTask.CleanupCopiedFiles()
-			}
-		}
-	}
-
-	// Remove task from manager
+	// Deliberately no object cleanup here. A copy target path is a pure function
+	// of the target segment ID, so an abandoned attempt's files share every key
+	// with whatever attempt replaced it: deleting "its own" files here would
+	// delete the live data of the attempt that succeeded. DataCoord already
+	// reclaims them without that hazard -- a failed task drops its target
+	// segments, and the binlog orphan scan removes anything left under a segment
+	// meta no longer references.
 	node.importTaskMgr.Remove(req.GetTaskID())
 
 	mlog.Info(context.TODO(), "datanode drop copy segment done")

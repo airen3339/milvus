@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/samber/lo"
 
@@ -33,6 +34,24 @@ import (
 
 const (
 	maxTaskQueueNum = 1024
+
+	// terminalTaskTTL bounds how long a finished task's entry stays resident
+	// once nothing has collected it. DropCompaction is the fast path and it is
+	// best-effort: it is sent once, never retried, and can miss entirely (the
+	// node was briefly unreachable, the drop outran the create, DataCoord
+	// dropped the record without sending one). This sweep is what makes every
+	// one of those bounded instead of resident until the process restarts.
+	//
+	// It MUST stay well above the window between a plan finishing here and
+	// DataCoord collecting its result -- normally a single poll round, since
+	// DataCoord queries every running plan continuously. Querying a plan this
+	// sweep already reclaimed answers "failed", so reclaiming one DataCoord
+	// could still collect would turn a compaction that actually succeeded into
+	// a discarded result and a pointless replan. A day of margin covers even a
+	// DataCoord stuck retrying the collection.
+	terminalTaskTTL = 24 * time.Hour
+	// terminalTaskSweepInterval is how often that sweep runs.
+	terminalTaskSweepInterval = 10 * time.Minute
 )
 
 type Executor interface {
@@ -53,6 +72,15 @@ type taskState struct {
 	compactor Compactor
 	state     datapb.CompactionTaskState
 	result    *datapb.CompactionPlanResult
+	// dropped records that DataCoord asked to remove this task while it was
+	// still executing. The entry cannot be dropped right then -- the compactor
+	// is running and completeTask still needs it -- so the removal is deferred
+	// to completion instead of being silently ignored.
+	dropped bool
+	// finishedAt is when the task reached a terminal state, i.e. when this
+	// entry became collectable. Zero while it is still executing. Read only by
+	// sweepTerminalTasks.
+	finishedAt time.Time
 }
 
 type executor struct {
@@ -149,10 +177,18 @@ func (e *executor) completeTask(planID int64, result *datapb.CompactionPlanResul
 			task.state = datapb.CompactionTaskState_failed
 		}
 
+		task.finishedAt = time.Now()
+
 		// Adjust slot usage
 		e.usingSlots -= getTaskSlotUsage(task.compactor)
 		if e.usingSlots < 0 {
 			e.usingSlots = 0
+		}
+		// Honor a drop that arrived while this task was still running.
+		if task.dropped {
+			mlog.Info(context.TODO(), "removing compaction task dropped while it was executing",
+				mlog.Int64("planID", planID))
+			delete(e.tasks, planID)
 		}
 		e.mu.Unlock()
 
@@ -173,29 +209,77 @@ func (e *executor) RemoveTask(planID int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if task, exists := e.tasks[planID]; exists {
-		// Only remove completed/failed tasks, not executing ones
-		if task.state != datapb.CompactionTaskState_executing {
-			mlog.Info(context.TODO(), "Compaction task removed",
-				mlog.Int64("planID", planID),
-				mlog.String("channel", task.compactor.GetChannelName()),
-				mlog.String("state", task.state.String()))
-			delete(e.tasks, planID)
-		}
+	task, exists := e.tasks[planID]
+	if !exists {
+		// Either the plan was already collected, or the drop outran its create
+		// (CompactionV2 can still be in chunk-manager setup when DataCoord
+		// abandons the RPC and drops the plan). In the latter case the late
+		// Enqueue installs an entry no drop will ever follow -- the TTL sweep
+		// is what reclaims it.
+		return
 	}
+	if task.state == datapb.CompactionTaskState_executing {
+		// Cannot drop it now, so remember the request. Without this the entry
+		// would stay resident until this DataNode restarts, while DropTask still
+		// reported success -- DataCoord would never ask again.
+		task.dropped = true
+		mlog.Info(context.TODO(), "compaction task drop deferred until it finishes",
+			mlog.Int64("planID", planID),
+			mlog.String("channel", task.compactor.GetChannelName()))
+		return
+	}
+	mlog.Info(context.TODO(), "Compaction task removed",
+		mlog.Int64("planID", planID),
+		mlog.String("channel", task.compactor.GetChannelName()),
+		mlog.String("state", task.state.String()))
+	delete(e.tasks, planID)
 }
 
 func (e *executor) Start(ctx context.Context) {
+	sweepTicker := time.NewTicker(terminalTaskSweepInterval)
+	defer sweepTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sweepTicker.C:
+			e.sweepTerminalTasks(ctx)
 		case task := <-e.taskCh:
 			GetExecPool().Submit(func() (any, error) {
 				e.executeTask(task)
 				return nil, nil
 			})
 		}
+	}
+}
+
+// sweepTerminalTasks reclaims finished entries nothing collected within
+// terminalTaskTTL. It is the only reclaim path that depends on nothing outside
+// this process: DropCompaction is sent once and never retried, so an entry
+// whose drop was lost, outran its create, or was never sent at all would
+// otherwise stay resident -- holding its result's binlog lists and its
+// compactor's plan -- until the DataNode restarts.
+//
+// Executing entries are never swept: their compactor is still running and
+// completeTask still needs them. The longest compaction budget DataCoord
+// allows is an hour, far inside the TTL, so a terminal entry this old has no
+// owner left to collect it.
+func (e *executor) sweepTerminalTasks(ctx context.Context) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	for planID, task := range e.tasks {
+		if task.state == datapb.CompactionTaskState_executing {
+			continue
+		}
+		if task.finishedAt.IsZero() || time.Since(task.finishedAt) <= terminalTaskTTL {
+			continue
+		}
+		mlog.Info(ctx, "reclaiming uncollected compaction task entry",
+			mlog.Int64("planID", planID),
+			mlog.String("state", task.state.String()),
+			mlog.Duration("age", time.Since(task.finishedAt)))
+		delete(e.tasks, planID)
 	}
 }
 

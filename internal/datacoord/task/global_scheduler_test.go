@@ -131,6 +131,99 @@ func TestGlobalScheduler_AbortAndRemoveTask(t *testing.T) {
 	assert.Equal(t, 0, scheduler.(*globalTaskScheduler).runningTasks.Len())
 }
 
+func TestGlobalScheduler_TryAbortAndRemoveTask(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.TODO(), cluster).(*globalTaskScheduler)
+
+	task := NewMockTask(t)
+	task.EXPECT().GetTaskID().Return(1).Maybe()
+	task.EXPECT().GetTaskState().Return(taskcommon.Init).Maybe()
+	task.EXPECT().GetTaskType().Return(taskcommon.Compaction).Maybe()
+	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	workerDropSawUnlockedTask := false
+	task.EXPECT().DropTaskOnWorker(mock.Anything).Run(func(session.Cluster) {
+		workerDropSawUnlockedTask = scheduler.TryUpdate(1, func() {})
+	}).Once()
+
+	scheduler.Enqueue(task)
+	assert.True(t, scheduler.TryAbortAndRemoveTask(1))
+	assert.True(t, workerDropSawUnlockedTask,
+		"worker cleanup must run after releasing the scheduler task lock")
+	assert.Nil(t, scheduler.pendingTasks.Get(1))
+	assert.False(t, scheduler.runningTasks.Contain(1))
+
+	scheduler.mu.Lock(int64(2))
+	assert.False(t, scheduler.TryAbortAndRemoveTask(2),
+		"GC handoff must not wait for an in-flight scheduler callback")
+	scheduler.mu.Unlock(int64(2))
+}
+
+// terminalDropTask ends its attempt on the first worker callback and records
+// whether the per-task lock was already released by the time the drop was sent.
+type terminalDropTask struct {
+	*versionAwareSchedulerTask
+	scheduler           *globalTaskScheduler
+	dropSawUnlockedTask atomic.Bool
+}
+
+func (t *terminalDropTask) CreateTaskOnWorker(nodeID int64, _ session.Cluster) {
+	t.nodeID.Store(nodeID)
+	t.state.Store(int32(taskcommon.Failed))
+}
+
+func (t *terminalDropTask) QueryTaskOnWorker(session.Cluster) {
+	t.state.Store(int32(taskcommon.Failed))
+}
+
+func (t *terminalDropTask) DropTaskOnWorker(session.Cluster) {
+	t.dropSawUnlockedTask.Store(t.scheduler.TryUpdate(t.id, func() {}))
+}
+
+// The terminal-state worker drop is an RPC bounded only by
+// dataCoord.requestTimeoutSeconds, and Finalize -- which compaction cleanup runs
+// under -- waits on the same per-task lock. Sending the drop inside the critical
+// section lets a node that stopped answering hold that lock for a second full
+// timeout on top of the one its query already spent, stalling cleanup and with
+// it the cleanup slot and channel exclusion cleanup is holding. Both dispatch
+// paths must therefore relinquish ownership under the lock and send afterwards.
+func TestGlobalScheduler_TerminalDropRunsOutsideTaskLock(t *testing.T) {
+	newTask := func(scheduler *globalTaskScheduler, id int64) *terminalDropTask {
+		return &terminalDropTask{
+			versionAwareSchedulerTask: newVersionAwareSchedulerTask(id, semver.Version{}),
+			scheduler:                 scheduler,
+		}
+	}
+
+	t.Run("query ended the attempt", func(t *testing.T) {
+		scheduler := NewGlobalTaskScheduler(context.TODO(), nil).(*globalTaskScheduler)
+		task := newTask(scheduler, 1)
+		scheduler.runningTasks.Insert(task.GetTaskID(), task)
+
+		scheduler.check()
+
+		assert.True(t, task.dropSawUnlockedTask.Load(),
+			"check must release the task lock before the terminal worker drop")
+		assert.False(t, scheduler.runningTasks.Contain(task.GetTaskID()),
+			"ownership is relinquished under the lock, not after the drop")
+	})
+
+	t.Run("create ended the attempt", func(t *testing.T) {
+		cluster := &versionAwareSchedulerCluster{slots: map[int64]*session.WorkerSlots{
+			1: {NodeID: 1, AvailableSlots: 10},
+		}}
+		scheduler := NewGlobalTaskScheduler(context.TODO(), cluster).(*globalTaskScheduler)
+		task := newTask(scheduler, 2)
+		scheduler.pendingTasks.Push(task)
+
+		scheduler.schedule()
+
+		assert.True(t, task.dropSawUnlockedTask.Load(),
+			"schedule must release the task lock before the terminal worker drop")
+		assert.False(t, scheduler.runningTasks.Contain(task.GetTaskID()),
+			"a task that terminated on create never enters runningTasks")
+	})
+}
+
 func TestGlobalScheduler_pickNode(t *testing.T) {
 	scheduler := NewGlobalTaskScheduler(context.TODO(), nil).(*globalTaskScheduler)
 
@@ -569,6 +662,7 @@ func TestGlobalScheduler_TerminalTaskClearsBackoff(t *testing.T) {
 	task.EXPECT().CreateTaskOnWorker(mock.Anything, mock.Anything).Run(func(nodeID int64, cluster session.Cluster) {
 		created.Store(true)
 	}).Maybe()
+	task.EXPECT().DropTaskOnWorker(mock.Anything).Return().Once()
 
 	// Seed a stale backoff entry from earlier dispatch failures whose delay has
 	// already elapsed, so the task is eligible for dispatch this round.
@@ -581,4 +675,109 @@ func TestGlobalScheduler_TerminalTaskClearsBackoff(t *testing.T) {
 	assert.False(t, ok, "backoff entry must be removed once the task reaches a terminal state")
 	assert.Equal(t, 0, scheduler.runningTasks.Len())
 	assert.Equal(t, 0, len(scheduler.pendingTasks.TaskIDs()))
+}
+
+// Finalize is how an owner takes a task back from the scheduler. Two properties
+// make it the handover point: the task can no longer be dispatched, and the
+// callback the owner runs cannot interleave with a worker callback.
+func TestGlobalScheduler_FinalizeRemovesTaskFromDispatch(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.TODO(), cluster).(*globalTaskScheduler)
+
+	task := NewMockTask(t)
+	task.EXPECT().GetTaskID().Return(1).Maybe()
+	task.EXPECT().GetTaskState().Return(taskcommon.Init).Maybe()
+	task.EXPECT().GetTaskSlot().Return(1).Maybe()
+	task.EXPECT().GetTaskType().Return(taskcommon.Compaction).Maybe()
+	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	task.EXPECT().GetTaskTime(mock.Anything).Return(time.Now()).Maybe()
+	task.EXPECT().GetTaskVersion().Return(0).Maybe()
+	scheduler.Enqueue(task)
+	assert.NotNil(t, scheduler.pendingTasks.Get(1))
+
+	ran := false
+	scheduler.Finalize(1, func() { ran = true })
+
+	assert.True(t, ran, "Finalize must run the owner's callback")
+	assert.Nil(t, scheduler.pendingTasks.Get(1),
+		"a finalized task must not be dispatchable again")
+	assert.False(t, scheduler.runningTasks.Contain(1))
+}
+
+func TestGlobalScheduler_FinalizeWaitsForInFlightCallback(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.TODO(), cluster).(*globalTaskScheduler)
+
+	// Stand in for a worker callback holding the per-task lock across its RPC.
+	scheduler.mu.Lock(int64(1))
+
+	done := make(chan struct{})
+	go func() {
+		scheduler.Finalize(1, func() { close(done) })
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("Finalize ran the owner's callback while a worker callback held the task")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	scheduler.mu.Unlock(int64(1))
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Finalize did not proceed after the worker callback drained")
+	}
+}
+
+func TestGlobalScheduler_TryUpdateNeverWaits(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.TODO(), cluster).(*globalTaskScheduler)
+
+	scheduler.mu.Lock(int64(1))
+	defer scheduler.mu.Unlock(int64(1))
+
+	returned := make(chan bool, 1)
+	go func() {
+		returned <- scheduler.TryUpdate(1, func() { t.Error("callback must not run") })
+	}()
+
+	select {
+	case ok := <-returned:
+		assert.False(t, ok, "TryUpdate must report that it did not run")
+	case <-time.After(5 * time.Second):
+		t.Fatal("TryUpdate blocked; the scheduling loop would stall")
+	}
+}
+
+// A dispatch that already popped a task re-inserts it while still holding the
+// per-task lock. Finalize must therefore remove under the lock, or the handover
+// is silently undone and the task gets dispatched again after cleanup.
+func TestGlobalScheduler_FinalizeOutlastsInFlightDispatchReinsert(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	scheduler := NewGlobalTaskScheduler(context.TODO(), cluster).(*globalTaskScheduler)
+
+	task := NewMockTask(t)
+	task.EXPECT().GetTaskID().Return(1).Maybe()
+	task.EXPECT().GetTaskState().Return(taskcommon.Init).Maybe()
+	task.EXPECT().GetTaskSlot().Return(1).Maybe()
+	task.EXPECT().GetTaskType().Return(taskcommon.Compaction).Maybe()
+	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return().Maybe()
+	task.EXPECT().GetTaskTime(mock.Anything).Return(time.Now()).Maybe()
+	task.EXPECT().GetTaskVersion().Return(0).Maybe()
+
+	// Stand in for a dispatch that popped the task and is mid-CreateTaskOnWorker:
+	// it holds the lock and will push the task back when its RPC fails.
+	scheduler.mu.Lock(int64(1))
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		scheduler.pendingTasks.Push(task)
+		scheduler.mu.Unlock(int64(1))
+	}()
+
+	scheduler.Finalize(1, func() {})
+
+	assert.Nil(t, scheduler.pendingTasks.Get(1),
+		"a task re-inserted by an in-flight dispatch must not survive Finalize")
+	assert.False(t, scheduler.runningTasks.Contain(1))
 }

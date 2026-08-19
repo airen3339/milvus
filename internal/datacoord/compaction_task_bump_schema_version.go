@@ -59,7 +59,7 @@ func newBumpSchemaVersionTask(t *datapb.CompactionTask, allocator allocator.Allo
 }
 
 func (t *bumpSchemaVersionTask) GetTaskID() int64 {
-	return t.GetTaskProto().GetPlanID()
+	return t.GetTask().GetPlanID()
 }
 
 func (t *bumpSchemaVersionTask) GetTaskType() taskcommon.Type {
@@ -67,10 +67,10 @@ func (t *bumpSchemaVersionTask) GetTaskType() taskcommon.Type {
 }
 
 func (t *bumpSchemaVersionTask) GetTaskState() taskcommon.State {
-	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
+	return taskcommon.FromCompactionState(t.GetTask().GetState())
 }
 
-func (t *bumpSchemaVersionTask) GetTaskProto() *datapb.CompactionTask {
+func (t *bumpSchemaVersionTask) GetTask() *datapb.CompactionTask {
 	return t.taskProto.Load().(*datapb.CompactionTask)
 }
 
@@ -87,11 +87,11 @@ func (t *bumpSchemaVersionTask) GetTaskTime(timeType taskcommon.TimeType) time.T
 }
 
 func (t *bumpSchemaVersionTask) GetTaskVersion() int64 {
-	return int64(t.GetTaskProto().GetRetryTimes())
+	return int64(t.GetTask().GetRetryTimes())
 }
 
 func (t *bumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
-	taskProto := t.GetTaskProto()
+	taskProto := t.GetTask()
 	if taskProto.GetSchema() == nil {
 		return nil, merr.WrapErrIllegalCompactionPlan("schema bump compaction task schema is nil")
 	}
@@ -152,7 +152,7 @@ func (t *bumpSchemaVersionTask) GetSlotUsage() int64 {
 }
 
 func (t *bumpSchemaVersionTask) GetLabel() string {
-	return fmt.Sprintf("%d-%s", t.GetTaskProto().GetPartitionID(), t.GetTaskProto().GetChannel())
+	return fmt.Sprintf("%d-%s", t.GetTask().GetPartitionID(), t.GetTask().GetChannel())
 }
 
 func (t *bumpSchemaVersionTask) SetTask(task *datapb.CompactionTask) {
@@ -160,7 +160,7 @@ func (t *bumpSchemaVersionTask) SetTask(task *datapb.CompactionTask) {
 }
 
 func (t *bumpSchemaVersionTask) ShadowClone(opts ...compactionTaskOpt) *datapb.CompactionTask {
-	cloned := proto.Clone(t.GetTaskProto()).(*datapb.CompactionTask)
+	cloned := proto.Clone(t.GetTask()).(*datapb.CompactionTask)
 	for _, opt := range opts {
 		opt(cloned)
 	}
@@ -172,7 +172,7 @@ func (t *bumpSchemaVersionTask) SetNodeID(nodeID int64) error {
 }
 
 func (t *bumpSchemaVersionTask) NeedReAssignNodeID() bool {
-	return t.GetTaskProto().GetState() == datapb.CompactionTaskState_pipelining && (t.GetTaskProto().GetNodeID() == 0 || t.GetTaskProto().GetNodeID() == NullNodeID)
+	return t.GetTask().GetState() == datapb.CompactionTaskState_pipelining && (t.GetTask().GetNodeID() == 0 || t.GetTask().GetNodeID() == NullNodeID)
 }
 
 func (t *bumpSchemaVersionTask) saveTaskMeta(task *datapb.CompactionTask) error {
@@ -180,17 +180,21 @@ func (t *bumpSchemaVersionTask) saveTaskMeta(task *datapb.CompactionTask) error 
 }
 
 func (t *bumpSchemaVersionTask) SaveTaskMeta() error {
-	return t.saveTaskMeta(t.GetTaskProto())
+	return t.saveTaskMeta(t.GetTask())
 }
 
 func (t *bumpSchemaVersionTask) Clean() bool {
+	// Runs under the scheduler's per-task lock, handed over by Finalize.
+	if cleanupAlreadyRan(t) {
+		return true
+	}
 	return t.doClean() == nil
 }
 
 func (t *bumpSchemaVersionTask) doClean() error {
-	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
-		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()))
+	log := mlog.With(mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+		mlog.Int64("PlanID", t.GetTask().GetPlanID()),
+		mlog.FieldCollectionID(t.GetTask().GetCollectionID()))
 	err := t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_cleaned))
 	if err != nil {
 		log.Warn(context.TODO(), "bumpSchemaVersionTask fail to updateAndSaveTaskMeta", mlog.Err(err))
@@ -204,7 +208,7 @@ func (t *bumpSchemaVersionTask) doClean() error {
 }
 
 func (t *bumpSchemaVersionTask) resetSegmentCompacting() {
-	t.meta.SetSegmentsCompacting(context.TODO(), t.GetTaskProto().GetInputSegments(), false)
+	t.meta.SetSegmentsCompacting(context.TODO(), t.GetTask().GetInputSegments(), false)
 }
 
 func (t *bumpSchemaVersionTask) processFailed() bool {
@@ -212,72 +216,106 @@ func (t *bumpSchemaVersionTask) processFailed() bool {
 }
 
 func (t *bumpSchemaVersionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
-	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
-		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()),
+	if workerCallbackPreempted(t) {
+		return
+	}
+	log := mlog.With(mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+		mlog.Int64("PlanID", t.GetTask().GetPlanID()),
+		mlog.FieldCollectionID(t.GetTask().GetCollectionID()),
 		mlog.FieldNodeID(nodeID))
 
 	plan, err := t.BuildCompactionRequest()
 	if err != nil {
 		log.Warn(context.TODO(), "bumpSchemaVersionTask failed to build compaction request", mlog.Err(err))
-		err = t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
+		err = t.updateAndSaveTaskMeta(setAttemptEnded(), setFailReason(err.Error()))
 		if err != nil {
 			log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
 		}
 		return
 	}
 
-	err = cluster.CreateCompaction(nodeID, plan, t.GetTaskProto().GetCollectionID())
-	if err != nil {
-		log.Warn(context.TODO(), "bumpSchemaVersionTask failed to notify compaction tasks to DataNode",
-			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-			mlog.FieldNodeID(nodeID),
-			mlog.Err(err))
-		err = t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_pipelining), setNodeID(NullNodeID))
-		if err != nil {
-			log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
+	// See mixCompactionTask.CreateTaskOnWorker: persist the assignment before the
+	// RPC so a failed save cannot leave an accepted plan looking unassigned, and
+	// stamp LastStateStartTime so the execution budget measures this attempt.
+	// The executing gauge is keyed by node, so the count has to move with the
+	// assignment being persisted here; see moveExecutingCompactionMetric.
+	originNodeID := t.GetTask().GetNodeID()
+	if err := t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_executing),
+		setNodeID(nodeID), setLastStateStartTime(time.Now().Unix())); err != nil {
+		log.Warn(context.TODO(), "bumpSchemaVersionTask failed to persist assignment, not sending plan",
+			mlog.Int64("planID", t.GetTask().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(err))
+		return
+	}
+	moveExecutingCompactionMetric(t.GetTask().GetType(), originNodeID, nodeID)
+
+	if err = cluster.CreateCompaction(nodeID, plan, t.GetTask().GetCollectionID()); err != nil {
+		if errors.Is(err, merr.ErrDuplicatedCompactionTask) {
+			// The worker already holds this plan, which proves an earlier attempt
+			// of ours was accepted.
+			log.Warn(context.TODO(), "bumpSchemaVersionTask plan already running on worker, keeping assignment",
+				mlog.Int64("planID", t.GetTask().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(err))
+			return
 		}
+		// See mixCompactionTask.CreateTaskOnWorker: any outcome other than a
+		// duplicate -- an explicit refusal or one we cannot read at all -- is
+		// handled the same way. A full rewrite takes its output segment ID from
+		// the pre-allocated range's begin, and its text index lands on fixed
+		// names under a base path derived from it, so a fresh planID and a fresh
+		// output range make classifying the refusal correctly unnecessary for
+		// safety.
+		log.Warn(context.TODO(), "bumpSchemaVersionTask create failed, abandoning attempt for replan",
+			mlog.Int64("planID", t.GetTask().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(err))
+		abandonAttempt(t, fmt.Sprintf("create failed: %v", err))
 		return
 	}
 
-	log.Info(context.TODO(), "bumpSchemaVersionTask created task on worker", mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+	log.Info(context.TODO(), "bumpSchemaVersionTask created task on worker", mlog.Int64("planID", t.GetTask().GetPlanID()),
 		mlog.FieldNodeID(nodeID))
-
-	err = t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_executing), setNodeID(nodeID))
-	if err != nil {
-		log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
-	}
 }
 
 func (t *bumpSchemaVersionTask) QueryTaskOnWorker(cluster session.Cluster) {
-	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
-		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()))
-	result, err := cluster.QueryCompaction(t.GetTaskProto().GetNodeID(), &datapb.CompactionStateRequest{
-		PlanID: t.GetTaskProto().GetPlanID(),
+	if workerCallbackPreempted(t) {
+		return
+	}
+	if noWorkerToQuery(t) {
+		return
+	}
+
+	log := mlog.With(mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+		mlog.Int64("PlanID", t.GetTask().GetPlanID()),
+		mlog.FieldCollectionID(t.GetTask().GetCollectionID()))
+	result, err := cluster.QueryCompaction(t.GetTask().GetNodeID(), &datapb.CompactionStateRequest{
+		PlanID: t.GetTask().GetPlanID(),
 	})
 	if err != nil || result == nil {
+		// See mixCompactionTask.QueryTaskOnWorker: an unanswered query never
+		// re-dispatches this plan; it waits, or abandons the attempt for a replan.
 		if errors.Is(err, merr.ErrNodeNotFound) {
-			if err := t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_pipelining), setNodeID(NullNodeID)); err != nil {
-				log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
-			}
+			log.Warn(context.TODO(), "bumpSchemaVersionTask worker left the cluster, abandoning attempt for replan",
+				mlog.FieldNodeID(t.GetTask().GetNodeID()), mlog.Err(err))
+			abandonAttempt(t, "assigned worker left the cluster")
+			return
 		}
-		log.Warn(context.TODO(), "bumpSchemaVersionTask failed to get compaction result", mlog.Err(err))
+		// Same rule as the create path: an RPC round that ends without an
+		// answer ends the attempt; see mixCompactionTask.QueryTaskOnWorker.
+		log.Warn(context.TODO(), "bumpSchemaVersionTask query unanswered, abandoning attempt for replan",
+			mlog.FieldNodeID(t.GetTask().GetNodeID()), mlog.Err(err))
+		abandonAttempt(t, "worker left the query unanswered")
 		return
 	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
 		if len(result.GetSegments()) == 0 {
 			log.Warn(context.TODO(), "bumpSchemaVersionTask illegal compaction results: no segments returned")
-			if err := t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_failed),
+			if err := t.updateAndSaveTaskMeta(setAttemptEnded(),
 				setFailReason("illegal compaction results: no segments returned")); err != nil {
 				log.Warn(context.TODO(), "bumpSchemaVersionTask failed to setState failed", mlog.Err(err))
 			}
 			return
 		}
-		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
+		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTask())
 		if err != nil {
-			if saveErr := t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_failed), setFailReason(err.Error())); saveErr != nil {
+			if saveErr := t.updateAndSaveTaskMeta(setAttemptEnded(), setFailReason(err.Error())); saveErr != nil {
 				log.Warn(context.TODO(), "bumpSchemaVersionTask failed to setState failed", mlog.Err(saveErr))
 			}
 			return
@@ -285,7 +323,7 @@ func (t *bumpSchemaVersionTask) QueryTaskOnWorker(cluster session.Cluster) {
 		if err := t.saveSegmentMeta(result); err != nil {
 			log.Warn(context.TODO(), "bumpSchemaVersionTask failed to save segment meta", mlog.Err(err))
 			if errors.Is(err, merr.ErrIllegalCompactionPlan) {
-				if saveErr := t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_failed),
+				if saveErr := t.updateAndSaveTaskMeta(setAttemptEnded(),
 					setFailReason(err.Error())); saveErr != nil {
 					log.Warn(context.TODO(), "bumpSchemaVersionTask failed to setState failed", mlog.Err(saveErr))
 				}
@@ -297,21 +335,21 @@ func (t *bumpSchemaVersionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing:
 		return
 	case datapb.CompactionTaskState_timeout:
-		err = t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_timeout))
+		err = t.updateAndSaveTaskMeta(setAttemptEnded())
 		if err != nil {
 			log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
 			return
 		}
 	case datapb.CompactionTaskState_failed:
 		log.Warn(context.TODO(), "bumpSchemaVersionTask fail in datanode")
-		if err := t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_failed),
+		if err := t.updateAndSaveTaskMeta(setAttemptEnded(),
 			setFailReason("compaction failed in datanode")); err != nil {
 			log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
 		}
 	default:
 		log.Error(context.TODO(), "not support compaction task state", mlog.String("state", result.GetState().String()))
 		reason := fmt.Sprintf("unsupported compaction state: %s", result.GetState().String())
-		if err = t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_failed),
+		if err = t.updateAndSaveTaskMeta(setAttemptEnded(),
 			setFailReason(reason)); err != nil {
 			log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
 			return
@@ -320,10 +358,10 @@ func (t *bumpSchemaVersionTask) QueryTaskOnWorker(cluster session.Cluster) {
 }
 
 func (t *bumpSchemaVersionTask) DropTaskOnWorker(cluster session.Cluster) {
-	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
-		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()))
-	if err := cluster.DropCompaction(t.GetTaskProto().GetNodeID(), t.GetTaskProto().GetPlanID()); err != nil {
+	log := mlog.With(mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+		mlog.Int64("PlanID", t.GetTask().GetPlanID()),
+		mlog.FieldCollectionID(t.GetTask().GetCollectionID()))
+	if err := cluster.DropCompaction(t.GetTask().GetNodeID(), t.GetTask().GetPlanID()); err != nil {
 		log.Warn(context.TODO(), "bumpSchemaVersionTask unable to drop compaction plan", mlog.Err(err))
 	}
 }
@@ -332,22 +370,22 @@ func (t *bumpSchemaVersionTask) DropTaskOnWorker(cluster session.Cluster) {
 // Note: return True means exit this state machine.
 // ONLY return True for Completed, Failed, Timeout
 func (t *bumpSchemaVersionTask) Process() bool {
-	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
-		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()))
-	lastState := t.GetTaskProto().GetState().String()
+	log := mlog.With(mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+		mlog.Int64("PlanID", t.GetTask().GetPlanID()),
+		mlog.FieldCollectionID(t.GetTask().GetCollectionID()))
+	lastState := t.GetTask().GetState().String()
 	processResult := false
-	switch t.GetTaskProto().GetState() {
+	switch t.GetTask().GetState() {
 	case datapb.CompactionTaskState_meta_saved:
 		processResult = t.processMetaSaved()
 	case datapb.CompactionTaskState_completed:
 		processResult = t.processCompleted()
 	case datapb.CompactionTaskState_failed:
 		processResult = t.processFailed()
-	case datapb.CompactionTaskState_timeout:
+	case datapb.CompactionTaskState_timeout, datapb.CompactionTaskState_retrying:
 		processResult = true
 	}
-	currentState := t.GetTaskProto().GetState().String()
+	currentState := t.GetTask().GetState().String()
 	if currentState != lastState {
 		log.Info(context.TODO(), "schema bump compaction task state changed", mlog.String("lastState", lastState), mlog.String("currentState", currentState))
 	}
@@ -355,13 +393,13 @@ func (t *bumpSchemaVersionTask) Process() bool {
 }
 
 func (t *bumpSchemaVersionTask) saveSegmentMeta(result *datapb.CompactionPlanResult) error {
-	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
-		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()))
+	log := mlog.With(mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+		mlog.Int64("PlanID", t.GetTask().GetPlanID()),
+		mlog.FieldCollectionID(t.GetTask().GetCollectionID()))
 	if err := binlog.CompressCompactionBinlogs(result.GetSegments()); err != nil {
 		return err
 	}
-	newSegments, metricMutation, err := t.meta.CompleteCompactionMutation(context.TODO(), t.GetTaskProto(), result)
+	newSegments, metricMutation, err := t.meta.CompleteCompactionMutation(context.TODO(), t.GetTask(), result)
 	if err != nil {
 		return err
 	}
@@ -387,7 +425,7 @@ func (t *bumpSchemaVersionTask) processMetaSaved() bool {
 	err := t.updateAndSaveTaskMeta(setState(datapb.CompactionTaskState_completed))
 	if err != nil {
 		mlog.Warn(context.TODO(), "bumpSchemaVersionTask unable to processMetaSaved",
-			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+			mlog.Int64("planID", t.GetTask().GetPlanID()),
 			mlog.Err(err))
 		return false
 	}
@@ -395,19 +433,19 @@ func (t *bumpSchemaVersionTask) processMetaSaved() bool {
 }
 
 func (t *bumpSchemaVersionTask) processCompleted() bool {
-	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
-		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
-		mlog.FieldCollectionID(t.GetTaskProto().GetCollectionID()))
+	log := mlog.With(mlog.Int64("triggerID", t.GetTask().GetTriggerID()),
+		mlog.Int64("PlanID", t.GetTask().GetPlanID()),
+		mlog.FieldCollectionID(t.GetTask().GetCollectionID()))
 	log.Info(context.TODO(), "bumpSchemaVersionTask processCompleted done")
 	return true
 }
 
 func (t *bumpSchemaVersionTask) updateAndSaveTaskMeta(opts ...compactionTaskOpt) error {
 	// if task state is completed, cleaned, failed, timeout, then do append end time and save
-	if t.GetTaskProto().State == datapb.CompactionTaskState_completed ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_cleaned ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_failed ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_timeout {
+	// Every terminal state stamps the end time, retrying included: it is where
+	// most attempts now end, and a record that reaches cleaned through it would
+	// otherwise be persisted with EndTime 0 forever.
+	if isTerminalCompactionTaskState(t.GetTask().State) {
 		ts := time.Now().Unix()
 		opts = append(opts, setEndTime(ts))
 	}

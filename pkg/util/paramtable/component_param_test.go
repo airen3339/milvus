@@ -790,8 +790,36 @@ func TestComponentParam(t *testing.T) {
 		params.Save("datacoord.scheduler.taskSlowThreshold", "1000")
 		assert.Equal(t, 1000*time.Second, Params.TaskSlowThreshold.GetAsDuration(time.Second))
 
-		params.Save("datacoord.statsTask.enable", "true")
+		oldSort := Params.EnableSortCompaction.SwapTempValue("true")
 		assert.True(t, Params.EnableSortCompaction.GetAsBool())
+		Params.EnableSortCompaction.SwapTempValue(oldSort)
+		sortField, ok := reflect.TypeOf(dataCoordConfig{}).FieldByName("EnableSortCompaction")
+		assert.True(t, ok)
+		assert.Equal(t, "false", sortField.Tag.Get("refreshable"))
+		assert.True(t, Params.EnableSortCompaction.Forbidden)
+		before := Params.EnableSortCompaction.GetValue()
+		updated := "false"
+		if before == updated {
+			updated = "true"
+		}
+		params.baseTable.mgr.OnEvent(&config.Event{
+			EventSource: config.RuntimeSource,
+			EventType:   config.UpdateType,
+			Key:         Params.EnableSortCompaction.Key,
+			Value:       updated,
+		})
+		assert.Equal(t, before, Params.EnableSortCompaction.GetValue(), "runtime updates must not change the static setting")
+		params.baseTable.mgr.OnEvent(&config.Event{
+			EventSource: config.RuntimeSource,
+			EventType:   config.UpdateType,
+			Key:         Params.EnableSortCompaction.FallbackKeys[0],
+			Value:       updated,
+		})
+		assert.Equal(t, before, Params.EnableSortCompaction.GetValue(), "runtime updates through the legacy key must also be ignored")
+		// Only the event path is covered. Forbidden suppresses change events, but
+		// it does not own the value: a runtime overlay (or a config source that
+		// refreshed its own snapshot) is still read by GetConfig ahead of any
+		// forbidden-key check, so this parameter is not static in the strong sense.
 		params.Save("datacoord.taskCheckInterval", "500")
 		assert.Equal(t, 500*time.Second, Params.TaskCheckInterval.GetAsDuration(time.Second))
 		params.Save("datacoord.statsTaskTriggerCount", "3")
@@ -1176,9 +1204,15 @@ func TestCachedParam(t *testing.T) {
 }
 
 func TestFallbackParam(t *testing.T) {
-	Init()
-	params := Get()
-	params.Save("common.chanNamePrefix.cluster", "foo")
+	manager := config.NewManager()
+	manager.SetConfig("common.chanNamePrefix.cluster", "foo")
+	param := &ParamItem{
+		Key:          "msgChannel.chanNamePrefix.cluster",
+		FallbackKeys: []string{"common.chanNamePrefix.cluster"},
+		DefaultValue: "by-dev",
+		Forbidden:    true,
+	}
+	param.Init(manager)
 
-	assert.Equal(t, "foo", params.CommonCfg.ClusterPrefix.GetValue())
+	assert.Equal(t, "foo", param.GetValue())
 }
